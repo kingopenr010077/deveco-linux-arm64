@@ -1,6 +1,9 @@
 import crypto from "crypto"
 import { exec } from "node:child_process"
 import { promisify } from "node:util"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { Global } from "@opencode-ai/core/global"
 import { logInfo, logWarn, logError } from "./log"
 import { LoginCancelledError, NetworkError, UnsupportedRegionError } from "./errors"
 import { httpClient } from "./http-client"
@@ -252,22 +255,55 @@ export class LoginService {
     // in double quotes is sufficient. Use `cmd start` / `open` / `xdg-open` rather
     // than the `open` npm package, which spawns PowerShell and is blocked by EDR /
     // AppLocker on hardened machines (regression from #531).
-    const command =
-      process.platform === "win32"
-        ? `start "" "${parsed.href}"`
-        : process.platform === "darwin"
-          ? `open "${parsed.href}"`
-          : `xdg-open "${parsed.href}"`
-
+    //
+    // On Linux there is frequently no browser at all (proot / Termux / headless
+    // servers), and `xdg-open` may exit 0 without opening anything. Termux ships
+    // `termux-open-url`, which hands the URL to the Android browser, so try it
+    // first and keep a copy of the URL on disk so it can be opened by hand.
+    const handoffPath = path.join(Global.Path.data, "login-url.txt")
+    let handoffWritten = false
     try {
-      await execAsync(command)
+      await fs.mkdir(Global.Path.data, { recursive: true })
+      await fs.writeFile(handoffPath, `${parsed.href}\n`, { mode: 0o600 })
+      handoffWritten = true
     } catch (err) {
-      logError("failed to open login page in browser", {
+      logWarn("failed to write login URL to disk", {
         service: "deveco",
         error: err instanceof Error ? err.message : String(err),
       })
-      throw new Error("Failed to open login page", { cause: err })
     }
+
+    const commands =
+      process.platform === "win32"
+        ? [`start "" "${parsed.href}"`]
+        : process.platform === "darwin"
+          ? [`open "${parsed.href}"`]
+          : [`termux-open-url "${parsed.href}"`, `xdg-open "${parsed.href}"`]
+
+    const failures: string[] = []
+    for (const command of commands) {
+      try {
+        await execAsync(command)
+        logInfo("opened login page", { service: "deveco", url: safeUrl, via: command.split(" ")[0] })
+        return
+      } catch (err) {
+        failures.push(`${command.split(" ")[0]}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    // Not fatal: the local auth server is already listening, so the user can
+    // still complete sign-in by opening the saved URL manually.
+    logError("failed to open login page in browser", {
+      service: "deveco",
+      url: safeUrl,
+      error: failures.join("; "),
+      handoff: handoffWritten ? handoffPath : undefined,
+    })
+    logWarn("open this URL in a browser to sign in", {
+      service: "deveco",
+      url: handoffWritten ? handoffPath : safeUrl,
+      login_url: parsed.href,
+    })
   }
 
   /**

@@ -1129,7 +1129,7 @@
     "reset_help": "Run `deveco auth reset` in a terminal to reset the damaged credentials, then reopen DevEco Code.",
     "loading_models": "Loading models...",
     "waiting_browser": "Waiting for browser sign-in...",
-    "continue_browser": "Continue in your browser to finish signing in.",
+    "continue_browser": "Continue in your browser to finish signing in. If no browser opened, run cat ~/.local/share/deveco/login-url.txt in another terminal to copy the sign-in link.",
     "saving_key": "Saving API key...",
     "save_failed": "Unable to save the API key. Please try again.",
     "command": "Manage provider authentication",
