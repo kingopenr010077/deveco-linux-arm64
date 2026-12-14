@@ -66,6 +66,17 @@ cd ~/your-project && deveco
 
 其余代码与上游保持一致。
 
+## 验证结果（proot Ubuntu 26.04 / ARM64）
+
+| 项目 | 结果 |
+|------|------|
+| `deveco --version` | `0.1.0` |
+| `deveco --help` | 全部子命令正常 |
+| `deveco serve --port 4096` | HTTP 200，内嵌 Web UI 正常返回 |
+| TUI 启动（pty） | 正常渲染 banner 与安全确认界面（opentui 原生库加载成功） |
+| 内置 ripgrep | `ripgrep 15.0.0` |
+| 安装脚本（镜像 + aria2c 多线程） | ~7.9 MB/s，安装成功 |
+
 ## 已知限制
 
 - **权限沙箱在 Linux 上不可用**：`@bitfun-ai/sandbox` 只提供 darwin / win32 原生包。上游代码对非 macOS 是 fail-closed（懒加载时抛 `UnsupportedPlatform`），因此 Linux 上以完全访问模式运行，不影响主流程。

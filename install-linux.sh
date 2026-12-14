@@ -73,6 +73,7 @@ install_tree() {
   mkdir -p "$target"
   rm -rf "$target/bin" "$target/vendor"
   cp -a "$src/." "$target/"
+  rm -f "$target/pkg.tar.gz"
   chmod 755 "$target/bin/$APP"
   ln -sfn "$target/bin/$APP" "$BIN_LINK"
   ok "已安装 deveco ${ver} -> ${target}"
@@ -101,7 +102,13 @@ else
   work=$(mktemp -d "$TMPDIR_BASE/deveco_install.XXXXXX")
   trap 'rm -rf "$work"' EXIT
   info "下载 $url"
-  curl -fL --retry 3 --retry-delay 2 -o "$work/pkg.tar.gz" "$url" || die "下载失败（可尝试 DEVECO_MIRROR=https://ghproxy.imciel.com）"
+  if command -v aria2c >/dev/null 2>&1; then
+    # 多线程下载；镜像或直连的 Release 资产都支持 Range
+    aria2c -x16 -s16 -k1M --console-log-level=warn --summary-interval=0 \
+      -d "$work" -o pkg.tar.gz "$url" || die "下载失败（可尝试 DEVECO_MIRROR=https://ghproxy.imciel.com）"
+  else
+    curl -fL --retry 3 --retry-delay 2 -o "$work/pkg.tar.gz" "$url" || die "下载失败（可尝试 DEVECO_MIRROR=https://ghproxy.imciel.com）"
+  fi
   tar xzf "$work/pkg.tar.gz" -C "$work" || die "解压失败"
   [ -x "$work/bin/$APP" ] || die "安装包内缺少 bin/$APP"
   got=$("$work/bin/$APP" --version 2>/dev/null || true)
