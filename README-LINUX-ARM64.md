@@ -108,6 +108,30 @@ deveco upgrade 0.3.0      # 指定版本
 | `latest()` 走 GitHub 而非 GitCode | 用不存在的 `DEVECO_LINUX_REPO` 得到 `404 https://api.github.com/...` ✅ |
 | `VERSION=v0.2.6` 环境变量安装 | 与 `deveco upgrade` 的调用约定一致，安装成功 ✅ |
 
+## 登录（华为账号）
+
+DevEco Code 的内置模型需要「Sign in with HUAWEI ID」，登录是浏览器 OAuth：程序在 `127.0.0.1:10101`（占用则 34567-34570）起本地回调服务器，拿到华为返回的 `tempToken` 后换取 JWT。
+
+从 **0.2.7** 起，Linux 下会依次尝试：
+
+1. `termux-open-url`（Termux/proot 环境，直接调起手机浏览器）
+2. `xdg-open`（有桌面环境时）
+3. 都失败也不影响登录继续，登录链接会写到 `~/.local/share/deveco/login-url.txt`
+
+浏览器没自动弹出来时，开另一个终端：
+
+```bash
+cat ~/.local/share/deveco/login-url.txt
+```
+
+把链接复制到手机/电脑浏览器打开。因为 proot 与 Android 共享网络命名空间，登录成功后浏览器跳转的 `http://127.0.0.1:10101/callback?...` 能直接打到 proot 内的回调服务器。
+
+注意事项：
+
+- 等待超时为 10 分钟，超时后重新触发登录即可（旧的 `login-url.txt` 会被覆盖）
+- 仅支持中国区华为账号，非中国区会返回 451 / 「仅支持中国区账号」
+- 内置模型请求会先做实名/协议校验，未实名时 TUI 会引导
+
 ## 已知限制
 
 - **权限沙箱在 Linux 上不可用**：`@bitfun-ai/sandbox` 只提供 darwin / win32 原生包。上游代码对非 macOS 是 fail-closed（懒加载时抛 `UnsupportedPlatform`），因此 Linux 上以完全访问模式运行，不影响主流程。
