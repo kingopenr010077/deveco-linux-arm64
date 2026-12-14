@@ -60,7 +60,11 @@ latest_version() {
   local api="https://api.github.com/repos/${REPO}/releases/latest"
   local json
   json=$(curl -fsSL "$api" 2>/dev/null) || die "无法获取最新版本，请用 -v 指定版本号"
-  echo "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -1
+  printf '%s' "$json" \
+    | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | head -1 \
+    | sed 's/.*"\([^"]*\)"$/\1/' \
+    | sed 's/^v//'
 }
 
 install_tree() {
