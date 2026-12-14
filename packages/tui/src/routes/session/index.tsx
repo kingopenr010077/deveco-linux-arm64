@@ -1,0 +1,3141 @@
+import {
+  batch,
+  createContext,
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  Switch,
+  untrack,
+  useContext,
+} from "solid-js"
+import { Dynamic } from "solid-js/web"
+import path from "node:path"
+import { mkdir, writeFile } from "node:fs/promises"
+import { useRoute, useRouteData } from "../../context/route"
+import { useProject } from "../../context/project"
+import { useSync } from "../../context/sync"
+import { useEvent } from "../../context/event"
+import { SplitBorder } from "../../ui/border"
+import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
+import { Spinner } from "../../component/spinner"
+import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
+import { BoxRenderable, ScrollBoxRenderable, addDefaultParsers, TextAttributes, RGBA } from "@opentui/core"
+import { Prompt, fullCancelSessions, type PromptRef } from "../../component/prompt"
+import type {
+  AssistantMessage,
+  Part,
+  Provider,
+  ToolPart,
+  UserMessage,
+  TextPart,
+  ReasoningPart,
+  SessionStatus,
+  DebugStatePart,
+  StepFinishPart,
+} from "@opencode-ai/sdk/v2"
+import { SessionError } from "./session-error"
+import { useLocal } from "../../context/local"
+import { Locale } from "../../util/locale"
+import { webSearchProviderLabel } from "../../util/tool-display"
+import { matchSkillExpansion } from "../../util/skill-match"
+import { useData } from "../../context/data"
+import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { useSDK } from "../../context/sdk"
+import { useEditorContext } from "../../context/editor"
+import { openEditor } from "../../editor"
+import { useDialog } from "../../ui/dialog"
+import { DialogAlert } from "../../ui/dialog-alert"
+import { TodoItem } from "../../component/todo-item"
+import { DialogMessage } from "./dialog-message"
+import type { PromptInfo } from "../../component/prompt/history"
+import { DialogConfirm } from "../../ui/dialog-confirm"
+import { DialogTimeline } from "./dialog-timeline"
+import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
+import { DialogSessionRename } from "../../component/dialog-session-rename"
+import { useSessionDirectoryMissingRecovery } from "../../component/session-directory-missing-recovery"
+import { Sidebar } from "./sidebar"
+import { SubagentFooter } from "./subagent-footer.tsx"
+import { SlowResponseTip } from "./slow-response-tip"
+import { BtwPanel } from "../../component/btw-overlay"
+import { filetype } from "../../util/filetype"
+import parsers from "../../parsers-config"
+import { errorMessage } from "../../util/error"
+import { Toast, useToast } from "../../ui/toast"
+import { useKV } from "../../context/kv.tsx"
+import stripAnsi from "strip-ansi"
+import { usePromptRef } from "../../context/prompt"
+import { useEpilogue } from "../../context/epilogue"
+import { normalizePath } from "../../util/path"
+import { PermissionPrompt } from "./permission"
+import { QuestionPrompt } from "./question"
+import { DialogExportOptions } from "../../ui/dialog-export-options"
+import * as Model from "../../util/model"
+import { formatTranscript } from "../../util/transcript"
+import { buildSessionEpilogue } from "../../util/presentation"
+import { setPreLayoutSiblingMargin } from "../../util/layout"
+import { useTuiConfig } from "../../config"
+import { useClipboard } from "../../context/clipboard"
+import { nextThinkingMode, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
+import { getScrollAcceleration } from "../../util/scroll"
+import { collapseToolOutput } from "../../util/collapse-tool-output"
+import { usePluginRuntime } from "../../plugin/runtime"
+import { DialogRetryAction } from "../../component/dialog-retry-action"
+import { getRevertDiffFiles } from "../../util/revert-diff"
+import { countStreamedEditLines, countStreamedLines } from "../../util/count-streamed-edit-lines"
+import { DEVECO_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
+import { PathFormatterProvider, usePathFormatter } from "../../context/path-format"
+import { useI18n } from "../../i18n"
+import { useBtw } from "../../context/btw"
+
+addDefaultParsers(parsers.parsers)
+
+const GO_UPSELL_FREE_TIER_LAST_SEEN_AT = "go_upsell_last_seen_at"
+const GO_UPSELL_FREE_TIER_DONT_SHOW = "go_upsell_dont_show"
+const GO_UPSELL_ACCOUNT_RATE_LIMIT_LAST_SEEN_AT = "go_upsell_account_rate_limit_last_seen_at"
+const GO_UPSELL_ACCOUNT_RATE_LIMIT_DONT_SHOW = "go_upsell_account_rate_limit_dont_show"
+const GO_UPSELL_WINDOW = 86_400_000 // 24 hrs
+const GO_UPSELL_PROVIDERS = new Set(["opencode", "opencode-go"])
+
+export const alwaysSeparate = new WeakSet<BoxRenderable>()
+
+type RetryAction = Extract<SessionStatus, { type: "retry" }>["action"]
+
+function goUpsellKeys(action: RetryAction) {
+  if (!action) return
+  if (!GO_UPSELL_PROVIDERS.has(action.provider)) return
+  if (action.reason === "free_tier_limit") {
+    return {
+      lastSeenAt: GO_UPSELL_FREE_TIER_LAST_SEEN_AT,
+      dontShow: GO_UPSELL_FREE_TIER_DONT_SHOW,
+    }
+  }
+  if (action.reason === "account_rate_limit") {
+    return {
+      lastSeenAt: GO_UPSELL_ACCOUNT_RATE_LIMIT_LAST_SEEN_AT,
+      dontShow: GO_UPSELL_ACCOUNT_RATE_LIMIT_DONT_SHOW,
+    }
+  }
+}
+
+const sessionBindingCommands = [
+  "session.share",
+  "session.rename",
+  "session.timeline",
+  "session.fork",
+  "session.compact",
+  "session.unshare",
+  "session.undo",
+  "session.redo",
+  "session.sidebar.toggle",
+  "session.toggle.conceal",
+  "session.toggle.timestamps",
+  "session.toggle.thinking",
+  "session.toggle.actions",
+  "session.toggle.scrollbar",
+  "session.toggle.generic_tool_output",
+  "session.first",
+  "session.last",
+  "session.messages_last_user",
+  "session.message.next",
+  "session.message.previous",
+  "messages.copy",
+  "session.copy",
+  "session.export",
+  "session.child.first",
+  "session.parent",
+  "session.child.next",
+  "session.child.previous",
+] as const
+
+const sessionGlobalBindingCommands = [
+  "session.page.up",
+  "session.page.down",
+  "session.line.up",
+  "session.line.down",
+  "session.half.page.up",
+  "session.half.page.down",
+] as const
+
+const sessionGlobalUnfocusedBindingCommands = ["session.first", "session.last"] as const
+
+const context = createContext<{
+  width: number
+  sessionID: string
+  conceal: () => boolean
+  thinkingMode: () => ThinkingMode
+  showThinking: () => boolean
+  showTimestamps: () => boolean
+  showDetails: () => boolean
+  showGenericToolOutput: () => boolean
+  showTokenUsage: () => "off" | "on" | "verbose"
+  diffWrapMode: () => "word" | "none"
+  providers: () => ReadonlyMap<string, Provider>
+  sync: ReturnType<typeof useSync>
+  tui: ReturnType<typeof useTuiConfig>
+}>()
+
+function use() {
+  const ctx = useContext(context)
+  if (!ctx) throw new Error("useContext must be used within a Session component")
+  return ctx
+}
+
+export function Session() {
+  const { t } = useI18n()
+  const setEpilogue = useEpilogue()
+  const renderer = useRenderer()
+  const clipboard = useClipboard()
+  const writeExport = async (file: string, content: string) => {
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, content)
+  }
+  const pluginRuntime = usePluginRuntime()
+  const btw = useBtw()
+  const route = useRouteData("session")
+  const { navigate } = useRoute()
+  const sync = useSync()
+  const event = useEvent()
+  const project = useProject()
+  const paths = useTuiPaths()
+  const tuiConfig = useTuiConfig()
+  const kv = useKV()
+  const { theme } = useTheme()
+  const promptRef = usePromptRef()
+  const session = createMemo(() => sync.session.get(route.sessionID))
+
+  createEffect(() => {
+    const title = Locale.truncate(session()?.title ?? "", 50)
+    const sessionID = session()?.id
+    setEpilogue(buildSessionEpilogue(renderer, { title, sessionID }))
+  })
+  onCleanup(() => setEpilogue())
+  const children = createMemo(() => {
+    const parentID = session()?.parentID ?? session()?.id
+    return sync.data.session
+      .filter((x) => x.parentID === parentID || x.id === parentID)
+      .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  })
+  const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
+  const messagesBeforeRevert = () => {
+    const messageID = session()?.revert?.messageID
+    if (!messageID) return messages()
+    const index = messages().findIndex((message) => message.id === messageID)
+    return index === -1 ? messages() : messages().slice(0, index)
+  }
+  const [hadMessages, setHadMessages] = createSignal(false)
+  createEffect(() => {
+    if (messages().length > 0) setHadMessages(true)
+  })
+  const foregroundTasks = createMemo(() =>
+    sync.data.capabilities.experimentalBackgroundSubagents
+      ? messages().flatMap((message) =>
+          (sync.data.part[message.id] ?? []).filter(
+            (part): part is ToolPart =>
+              part.type === "tool" &&
+              part.tool === "task" &&
+              part.state.status === "running" &&
+              part.state.metadata?.background !== true,
+          ),
+        )
+      : [],
+  )
+  const permissions = createMemo(() => {
+    if (session()?.parentID) return []
+    return children().flatMap((x) => sync.data.permission[x.id] ?? [])
+  })
+  const questions = createMemo(() => {
+    if (session()?.parentID) return []
+    return children().flatMap((x) => sync.data.question[x.id] ?? [])
+  })
+  const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
+  const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
+
+  const pending = createMemo(() => {
+    const completed = messages().findLastIndex((message) => message.role === "assistant" && message.time.completed)
+    const pending = messages().findLastIndex(
+      (message, index) => index > completed && message.role === "assistant" && !message.time.completed,
+    )
+    return pending === -1 ? undefined : pending
+  })
+
+  const lastAssistant = createMemo(() => {
+    return messages().findLast((x) => x.role === "assistant")
+  })
+
+  const dimensions = useTerminalDimensions()
+  const [sidebar, setSidebar] = kv.signal<"auto" | "hide">("sidebar", "auto")
+  const [sidebarOpen, setSidebarOpen] = createSignal(false)
+  const [conceal, setConceal] = createSignal(true)
+  const thinking = useThinkingMode()
+  const thinkingMode = thinking.mode
+  const showThinking = createMemo(() => true)
+  const [timestamps, setTimestamps] = kv.signal<"hide" | "show">("timestamps", "hide")
+  const [showDetails, setShowDetails] = kv.signal("tool_details_visibility", true)
+  const [showAssistantMetadata, _setShowAssistantMetadata] = kv.signal("assistant_metadata_visibility", true)
+  const [showScrollbar, setShowScrollbar] = kv.signal("scrollbar_visible", true)
+  const [diffWrapMode] = kv.signal<"word" | "none">("diff_wrap_mode", "word")
+  const [_animationsEnabled, _setAnimationsEnabled] = kv.signal("animations_enabled", true)
+  const [showGenericToolOutput, setShowGenericToolOutput] = kv.signal("generic_tool_output_visibility", false)
+  const [showTokenUsage, setShowTokenUsage] = kv.signal("token_usage_mode", "off" as "off" | "on" | "verbose")
+  const [atBottom, setAtBottom] = createSignal(true)
+  const [atTop, setAtTop] = createSignal(true)
+  const [jumpHover, setJumpHover] = createSignal(false)
+  const [jumpTopHover, setJumpTopHover] = createSignal(false)
+
+  const wide = createMemo(() => dimensions().width > 120)
+  const sidebarVisible = createMemo(() => {
+    if (session()?.parentID) return false
+    if (sidebarOpen()) return true
+    if (sidebar() === "auto" && wide()) return true
+    return false
+  })
+  const showTimestamps = createMemo(() => timestamps() === "show")
+  const contentWidth = createMemo(() => dimensions().width - (sidebarVisible() ? 42 : 0) - 4)
+  const providers = createMemo(() => Model.index(sync.data.provider))
+
+  const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
+  const toast = useToast()
+  const sdk = useSDK()
+  const editor = useEditorContext()
+  const recovery = useSessionDirectoryMissingRecovery()
+
+  createEffect(() => {
+    const sessionID = route.sessionID
+    void (async () => {
+      const previousWorkspace = untrack(() => project.workspace.current())
+      const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
+      if (!result.data) {
+        toast.show({
+          message: `Session not found: ${sessionID}`,
+          variant: "error",
+          duration: 5000,
+        })
+        navigate({ type: "home" })
+        return
+      }
+
+      if (result.data.workspaceID !== previousWorkspace) {
+        project.workspace.set(result.data.workspaceID)
+
+        // Sync all the data for this workspace. Note that this
+        // workspace may not exist anymore which is why this is not
+        // fatal. If it doesn't we still want to show the session
+        // (which will be non-interactive)
+        try {
+          await sync.bootstrap({ fatal: false })
+        } catch {}
+      }
+      editor.reconnect(result.data.directory)
+      sync.session.evictOthers(sessionID)
+      await sync.session.sync(sessionID)
+      if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
+    })().catch((error) => {
+      if (route.sessionID !== sessionID) return
+      // A deleted working directory is recoverable: offer to move this session
+      // into the current one instead of dumping the raw error and bouncing home.
+      // The id is passed explicitly because the 409 body carries the directory only.
+      if (recovery.recover(error, sessionID)) return
+      toast.show({
+        message: errorMessage(error),
+        variant: "error",
+        duration: 5000,
+      })
+      navigate({ type: "home" })
+    })
+  })
+
+  let lastSwitch: string | undefined = undefined
+  event.on("message.part.updated", (evt) => {
+    const part = evt.properties.part
+    if (part.type !== "tool") return
+    if (part.sessionID !== route.sessionID) return
+    if (part.state.status !== "completed") return
+    if (part.id === lastSwitch) return
+
+    if (part.tool === "plan_exit") {
+      local.agent.set("build")
+      lastSwitch = part.id
+    } else if (part.tool === "plan_enter") {
+      local.agent.set("plan")
+      lastSwitch = part.id
+    }
+  })
+
+  let seeded = false
+  let scroll: ScrollBoxRenderable
+  // The scrollbar emits "change" for every scroll position change (wheel, keys,
+  // drag, sticky follow, programmatic scrollTo), so it drives the scroll edge state.
+  const updateScrollEdges = () => {
+    if (!scroll || scroll.isDestroyed) return
+    setAtTop(scroll.scrollTop <= 0)
+    setAtBottom(scroll.scrollHeight - scroll.viewport.height - scroll.scrollTop <= 1)
+  }
+  createEffect(on(dimensions, updateScrollEdges))
+  // The hints unmount while hovered so mouse-out never fires; clear hover when they hide
+  createEffect(() => {
+    if (atTop()) setJumpTopHover(false)
+    if (atBottom()) setJumpHover(false)
+  })
+  let prompt: PromptRef | undefined
+  const bind = (r: PromptRef | undefined) => {
+    prompt = r
+    promptRef.set(r)
+    if (seeded || !route.prompt || !r) return
+    seeded = true
+    r.set(route.prompt)
+  }
+  const keymap = useOpencodeKeymap()
+  const dialog = useDialog()
+
+  event.on("session.status", (evt) => {
+    if (evt.properties.sessionID !== route.sessionID) return
+    if (evt.properties.status.type !== "retry") return
+    if (!evt.properties.status.action) return
+    if (dialog.stack.length > 0) return
+
+    const keys = goUpsellKeys(evt.properties.status.action)
+    if (!keys) return
+
+    const seen = kv.get(keys.lastSeenAt)
+    if (typeof seen === "number" && Date.now() - seen < GO_UPSELL_WINDOW) return
+
+    if (kv.get(keys.dontShow)) return
+
+    void DialogRetryAction.show(dialog, evt.properties.status.action).then((dontShowAgain) => {
+      if (dontShowAgain) kv.set(keys.dontShow, true)
+      kv.set(keys.lastSeenAt, Date.now())
+    })
+  })
+
+  // Helper: Find next visible message boundary in direction
+  const findNextVisibleMessage = (direction: "next" | "prev"): string | null => {
+    const children = scroll.getChildren()
+    const messagesList = messages()
+    const scrollTop = scroll.y
+
+    // Get visible messages sorted by position, filtering for valid non-synthetic, non-ignored content
+    const visibleMessages = children
+      .filter((c) => {
+        if (!c.id) return false
+        const message = messagesList.find((m) => m.id === c.id)
+        if (!message) return false
+
+        // Check if message has valid non-synthetic, non-ignored text parts
+        const parts = sync.data.part[message.id]
+        if (!parts || !Array.isArray(parts)) return false
+
+        return parts.some((part) => part && part.type === "text" && !part.synthetic && !part.ignored)
+      })
+      .sort((a, b) => a.y - b.y)
+
+    if (visibleMessages.length === 0) return null
+
+    if (direction === "next") {
+      // Find first message below current position
+      return visibleMessages.find((c) => c.y > scrollTop + 10)?.id ?? null
+    }
+    // Find last message above current position
+    return [...visibleMessages].reverse().find((c) => c.y < scrollTop - 10)?.id ?? null
+  }
+
+  // Helper: Scroll to message in direction or fallback to page scroll
+  const scrollToMessage = (direction: "next" | "prev", dialog: ReturnType<typeof useDialog>) => {
+    const targetID = findNextVisibleMessage(direction)
+
+    if (!targetID) {
+      scroll.scrollBy(direction === "next" ? scroll.height : -scroll.height)
+      dialog.clear()
+      return
+    }
+
+    const child = scroll.getChildren().find((c) => c.id === targetID)
+    if (child) scroll.scrollBy(child.y - scroll.y - 1)
+    dialog.clear()
+  }
+
+  function toBottom() {
+    setTimeout(() => {
+      if (!scroll || scroll.isDestroyed) return
+      scroll.scrollTo(scroll.scrollHeight)
+    }, 50)
+  }
+
+  const local = useLocal()
+
+  function enterChild(sessionID: string) {
+    navigate({
+      type: "session",
+      sessionID,
+    })
+    const status = sync.data.session_status[sessionID]
+    if (status?.type === "retry") void DialogAlert.show(dialog, t("dialog.retry_error"), status.message)
+  }
+
+  function moveFirstChild() {
+    if (children().length === 1) return
+    const next = children().find((x) => !!x.parentID)
+    if (next) enterChild(next.id)
+  }
+
+  function moveChild(direction: number) {
+    if (children().length === 1) return
+
+    const sessions = children().filter((x) => !!x.parentID)
+    let next = sessions.findIndex((x) => x.id === session()?.id) - direction
+
+    if (next >= sessions.length) next = 0
+    if (next < 0) next = sessions.length - 1
+    if (sessions[next]) enterChild(sessions[next].id)
+  }
+
+  function childSessionHandler(func: () => void) {
+    return () => {
+      if (!session()?.parentID || dialog.stack.length > 0) return
+      func()
+    }
+  }
+
+  const sessionCommandList = createMemo(() => [
+    {
+      title: session()?.share?.url ? t("command.copy_share_link") : t("command.share_session"),
+      value: "session.share",
+      suggested: route.type === "session",
+      category: t("category.session"),
+      enabled: sync.data.config.share !== "disabled",
+      hidden: true,
+      slash: {
+        name: "share",
+      },
+      run: async () => {
+        const copy = (url: string) =>
+          clipboard
+            .write?.(url)
+            .then(() => toast.show({ message: t("toast.share_url_copied"), variant: "success" }))
+            .catch(() => toast.show({ message: t("toast.share_url_failed"), variant: "error" }))
+        const url = session()?.share?.url
+        if (url) {
+          await copy(url)
+          dialog.clear()
+          return
+        }
+        if (!kv.get("share_consent", false)) {
+          const ok = await DialogConfirm.show(dialog, t("dialog.share_session_title"), t("dialog.share_confirm"))
+          if (ok !== true) return
+          kv.set("share_consent", true)
+        }
+        await sdk.client.session
+          .share({
+            sessionID: route.sessionID,
+          })
+          .then((res) => copy(res.data!.share!.url))
+          .catch((error) => {
+            toast.show({
+              message: error instanceof Error ? error.message : t("toast.share_failed"),
+              variant: "error",
+            })
+          })
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.rename_session"),
+      value: "session.rename",
+      category: t("category.session"),
+      slash: {
+        name: "rename",
+      },
+      run: () => {
+        dialog.replace(() => <DialogSessionRename session={route.sessionID} />)
+      },
+    },
+    {
+      title: t("command.jump_to_message"),
+      value: "session.timeline",
+      category: t("category.session"),
+      slash: {
+        name: "timeline",
+      },
+      run: () => {
+        dialog.replace(() => (
+          <DialogTimeline
+            onMove={(messageID) => {
+              const child = scroll.getChildren().find((child) => {
+                return child.id === messageID
+              })
+              if (child) scroll.scrollBy(child.y - scroll.y - 1)
+            }}
+            sessionID={route.sessionID}
+            setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+          />
+        ))
+      },
+    },
+    {
+      title: t("command.fork_session"),
+      value: "session.fork",
+      category: t("category.session"),
+      slash: {
+        name: "fork",
+      },
+      run: () => {
+        dialog.replace(() => (
+          <DialogForkFromTimeline
+            onMove={(messageID) => {
+              if (!messageID) return
+              const child = scroll.getChildren().find((child) => {
+                return child.id === messageID
+              })
+              if (child) scroll.scrollBy(child.y - scroll.y - 1)
+            }}
+            sessionID={route.sessionID}
+          />
+        ))
+      },
+    },
+    {
+      title: t("command.compact_session"),
+      value: "session.compact",
+      category: t("category.session"),
+      slash: {
+        name: "compact",
+        aliases: ["summarize"],
+      },
+      run: () => {
+        const selectedModel = local.model.current()
+        if (!selectedModel) {
+          toast.show({
+            variant: "warning",
+            message: "Connect a provider to summarize this session",
+            duration: 3000,
+          })
+          return
+        }
+        void sdk.client.session.summarize({
+          sessionID: route.sessionID,
+          modelID: selectedModel.modelID,
+          providerID: selectedModel.providerID,
+        })
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.unshare_session"),
+      value: "session.unshare",
+      category: t("category.session"),
+      enabled: !!session()?.share?.url,
+      hidden: true,
+      slash: {
+        name: "unshare",
+      },
+      run: async () => {
+        await sdk.client.session
+          .unshare({
+            sessionID: route.sessionID,
+          })
+          .then(() => toast.show({ message: t("toast.session_unshared"), variant: "success" }))
+          .catch((error) => {
+            toast.show({
+              message: error instanceof Error ? error.message : t("toast.unshare_failed"),
+              variant: "error",
+            })
+          })
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.undo_previous_message"),
+      value: "session.undo",
+      category: t("category.session"),
+      slash: {
+        name: "undo",
+      },
+      run: async () => {
+        const status = sync.data.session_status?.[route.sessionID]
+        if (status?.type !== "idle") await sdk.client.session.abort({ sessionID: route.sessionID }).catch(() => {})
+        const message = messagesBeforeRevert().findLast((item) => item.role === "user")
+        if (!message) return
+        void sdk.client.session
+          .revert({
+            sessionID: route.sessionID,
+            messageID: message.id,
+          })
+          .then(() => {
+            toBottom()
+          })
+        const parts = sync.data.part[message.id]
+        prompt?.set(
+          parts.reduce(
+            (agg, part) => {
+              if (part.type === "text") {
+                if (!part.synthetic) agg.input += part.text
+              }
+              if (part.type === "file") agg.parts.push(part)
+              return agg
+            },
+            { input: "", parts: [] as PromptInfo["parts"] },
+          ),
+        )
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.redo"),
+      value: "session.redo",
+      category: t("category.session"),
+      enabled: !!session()?.revert?.messageID,
+      slash: {
+        name: "redo",
+      },
+      run: () => {
+        dialog.clear()
+        const messageID = session()?.revert?.messageID
+        if (!messageID) return
+        const message = messages().find((x) => x.role === "user" && x.id > messageID)
+        if (!message) {
+          void sdk.client.session.unrevert({
+            sessionID: route.sessionID,
+          })
+          prompt?.set({ input: "", parts: [] })
+          return
+        }
+        void sdk.client.session.revert({
+          sessionID: route.sessionID,
+          messageID: message.id,
+        })
+      },
+    },
+    {
+      title: sidebarVisible() ? t("command.hide_sidebar") : t("command.show_sidebar"),
+      value: "session.sidebar.toggle",
+      category: t("category.session"),
+      run: () => {
+        batch(() => {
+          const isVisible = sidebarVisible()
+          setSidebar(() => (isVisible ? "hide" : "auto"))
+          setSidebarOpen(!isVisible)
+        })
+        dialog.clear()
+      },
+    },
+    {
+      title: conceal() ? t("command.disable_code_concealment") : t("command.enable_code_concealment"),
+      value: "session.toggle.conceal",
+      category: t("category.session"),
+      run: () => {
+        setConceal((prev) => !prev)
+        dialog.clear()
+      },
+    },
+    {
+      title: showTimestamps() ? t("command.hide_timestamps") : t("command.show_timestamps"),
+      value: "session.toggle.timestamps",
+      category: t("category.session"),
+      slash: {
+        name: "timestamps",
+        aliases: ["toggle-timestamps"],
+      },
+      run: () => {
+        setTimestamps((prev) => (prev === "show" ? "hide" : "show"))
+        dialog.clear()
+      },
+    },
+    {
+      title: (() => {
+        const next = nextThinkingMode(thinkingMode())
+        if (next === "hide") return t("command.collapse_thinking")
+        return t("command.expand_thinking")
+      })(),
+      value: "session.toggle.thinking",
+      category: t("category.session"),
+      slash: {
+        name: "thinking",
+        aliases: ["toggle-thinking"],
+      },
+      run: () => {
+        thinking.set(nextThinkingMode(thinkingMode()))
+        dialog.clear()
+      },
+    },
+    {
+      title: showDetails() ? t("command.hide_tool_details") : t("command.show_tool_details"),
+      value: "session.toggle.actions",
+      category: t("category.session"),
+      run: () => {
+        setShowDetails((prev) => !prev)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.toggle_session_scrollbar"),
+      value: "session.toggle.scrollbar",
+      category: t("category.session"),
+      run: () => {
+        setShowScrollbar((prev) => !prev)
+        dialog.clear()
+      },
+    },
+    {
+      title: showGenericToolOutput() ? t("command.hide_generic_tool_output") : t("command.show_generic_tool_output"),
+      value: "session.toggle.generic_tool_output",
+      category: t("category.session"),
+      run: () => {
+        setShowGenericToolOutput((prev) => !prev)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_page_up"),
+      value: "session.page.up",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(-scroll.height / 2)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_page_down"),
+      value: "session.page.down",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(scroll.height / 2)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_line_up"),
+      value: "session.line.up",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(-1)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_line_down"),
+      value: "session.line.down",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(1)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_half_page_up"),
+      value: "session.half.page.up",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(-scroll.height / 4)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_half_page_down"),
+      value: "session.half.page.down",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollBy(scroll.height / 4)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_first"),
+      value: "session.first",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollTo(0)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.messages_last"),
+      value: "session.last",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        scroll.scrollTo(scroll.scrollHeight)
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.jump_to_last_user_message"),
+      value: "session.messages_last_user",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        const messages = sync.data.message[route.sessionID]
+        if (!messages || !messages.length) return
+
+        // Find the most recent user message with non-ignored, non-synthetic text parts
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const message = messages[i]
+          if (!message || message.role !== "user") continue
+
+          const parts = sync.data.part[message.id]
+          if (!parts || !Array.isArray(parts)) continue
+
+          const hasValidTextPart = parts.some(
+            (part) => part && part.type === "text" && !part.synthetic && !part.ignored,
+          )
+
+          if (hasValidTextPart) {
+            const child = scroll.getChildren().find((child) => {
+              return child.id === message.id
+            })
+            if (child) scroll.scrollBy(child.y - scroll.y - 1)
+            break
+          }
+        }
+      },
+    },
+    {
+      title: t("command.messages_next"),
+      value: "session.message.next",
+      category: t("category.session"),
+      hidden: true,
+      run: () => scrollToMessage("next", dialog),
+    },
+    {
+      title: t("command.messages_prev"),
+      value: "session.message.previous",
+      category: t("category.session"),
+      hidden: true,
+      run: () => scrollToMessage("prev", dialog),
+    },
+    {
+      title: t("command.copy_last_message"),
+      value: "messages.copy",
+      category: t("category.session"),
+      run: () => {
+        const lastAssistantMessage = messagesBeforeRevert().findLast((message) => message.role === "assistant")
+        if (!lastAssistantMessage) {
+          toast.show({ message: t("toast.no_assistant_messages"), variant: "error" })
+          dialog.clear()
+          return
+        }
+
+        const parts = sync.data.part[lastAssistantMessage.id] ?? []
+        const textParts = parts.filter((part) => part.type === "text")
+        if (textParts.length === 0) {
+          toast.show({ message: t("toast.no_text_parts"), variant: "error" })
+          dialog.clear()
+          return
+        }
+
+        const text = textParts
+          .map((part) => part.text)
+          .join("\n")
+          .trim()
+        if (!text) {
+          toast.show({
+            message: "No text content found in last assistant message",
+            variant: "error",
+          })
+          dialog.clear()
+          return
+        }
+
+        clipboard
+          .write?.(text)
+          .then(() => toast.show({ message: t("toast.message_copied"), variant: "success" }))
+          .catch(() => toast.show({ message: t("toast.copy_failed"), variant: "error" }))
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.copy_transcript"),
+      value: "session.copy",
+      category: t("category.session"),
+      slash: {
+        name: "copy",
+      },
+      run: async () => {
+        try {
+          const sessionData = session()
+          if (!sessionData) return
+          const sessionMessages = messages()
+          const transcript = formatTranscript(
+            sessionData,
+            sessionMessages.map((msg) => ({ info: msg, parts: sync.data.part[msg.id] ?? [] })),
+            {
+              thinking: showThinking(),
+              toolDetails: showDetails(),
+              assistantMetadata: showAssistantMetadata(),
+              providers: sync.data.provider,
+            },
+          )
+          await clipboard.write?.(transcript)
+          toast.show({ message: t("toast.transcript_copied"), variant: "success" })
+        } catch {
+          toast.show({ message: t("toast.transcript_copy_failed"), variant: "error" })
+        }
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.export_transcript"),
+      value: "session.export",
+      category: t("category.session"),
+      slash: {
+        name: "export",
+      },
+      run: async () => {
+        try {
+          const sessionData = session()
+          if (!sessionData) return
+          const sessionMessages = messages()
+
+          const defaultFilename = `session-${sessionData.id.slice(0, 8)}.md`
+
+          const options = await DialogExportOptions.show(
+            dialog,
+            defaultFilename,
+            showThinking(),
+            showDetails(),
+            showAssistantMetadata(),
+            false,
+          )
+
+          if (options === null) return
+
+          const transcript = formatTranscript(
+            sessionData,
+            sessionMessages.map((msg) => ({ info: msg, parts: sync.data.part[msg.id] ?? [] })),
+            {
+              thinking: options.thinking,
+              toolDetails: options.toolDetails,
+              assistantMetadata: options.assistantMetadata,
+              providers: sync.data.provider,
+            },
+          )
+
+          if (options.openWithoutSaving) {
+            // Just open in editor without saving
+            await openEditor({
+              renderer,
+              value: transcript,
+              cwd:
+                (project.instance.path().worktree === "/" ? undefined : project.instance.path().worktree) ||
+                project.instance.directory() ||
+                paths.cwd,
+            })
+          } else {
+            const exportDir = paths.cwd
+            const filename = options.filename.trim()
+            const filepath = path.join(exportDir, filename)
+
+            await writeExport(filepath, transcript)
+
+            // Open with EDITOR if available
+            const result = await openEditor({
+              renderer,
+              value: transcript,
+              cwd:
+                (project.instance.path().worktree === "/" ? undefined : project.instance.path().worktree) ||
+                project.instance.directory() ||
+                paths.cwd,
+            })
+            if (result !== undefined) {
+              await writeExport(filepath, result)
+            }
+
+            toast.show({ message: t("toast.session_exported", { filename }), variant: "success" })
+          }
+        } catch {
+          toast.show({ message: t("toast.export_failed"), variant: "error" })
+        }
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.background_subagents"),
+      value: "session.background",
+      category: t("category.session"),
+      hidden: true,
+      enabled: foregroundTasks().length > 0,
+      run: () => {
+        void sdk.client.experimental.session.background({
+          sessionID: route.sessionID,
+          workspace: project.workspace.current(),
+        })
+        dialog.clear()
+      },
+    },
+    {
+      title: t("command.go_to_child_session"),
+      value: "session.child.first",
+      category: t("category.session"),
+      hidden: true,
+      run: () => {
+        dialog.clear()
+        moveFirstChild()
+      },
+    },
+    {
+      title: t("command.go_to_parent_session"),
+      value: "session.parent",
+      category: t("category.session"),
+      hidden: true,
+      enabled: !!session()?.parentID,
+      run: childSessionHandler(() => {
+        const parentID = session()?.parentID
+        if (parentID) {
+          navigate({
+            type: "session",
+            sessionID: parentID,
+          })
+        }
+        dialog.clear()
+      }),
+    },
+    {
+      title: t("command.next_child_session"),
+      value: "session.child.next",
+      category: t("category.session"),
+      hidden: true,
+      enabled: !!session()?.parentID,
+      run: childSessionHandler(() => {
+        dialog.clear()
+        moveChild(1)
+      }),
+    },
+    {
+      title: t("command.previous_child_session"),
+      value: "session.child.previous",
+      category: t("category.session"),
+      hidden: true,
+      enabled: !!session()?.parentID,
+      run: childSessionHandler(() => {
+        dialog.clear()
+        moveChild(-1)
+      }),
+    },
+  ])
+
+  const sessionCommands = createMemo(() =>
+    sessionCommandList().map((command) => ({
+      namespace: "palette",
+      name: command.value,
+      desc: "description" in command ? command.description : undefined,
+      slashName: "slash" in command ? command.slash?.name : undefined,
+      slashAliases: "slash" in command ? command.slash?.aliases : undefined,
+      ...command,
+    })),
+  )
+
+  useBindings(() => ({
+    commands: sessionCommands(),
+  }))
+
+  useBindings(() => ({
+    bindings: tuiConfig.keybinds.gather("session.global", sessionGlobalBindingCommands),
+  }))
+
+  useBindings(() => ({
+    enabled: () => renderer.currentFocusedEditor === null,
+    bindings: tuiConfig.keybinds.gather("session.global.unfocused", sessionGlobalUnfocusedBindingCommands),
+  }))
+
+  useBindings(() => ({
+    mode: DEVECO_BASE_MODE,
+    bindings: tuiConfig.keybinds.gather("session", sessionBindingCommands),
+  }))
+
+  useBindings(() => ({
+    mode: DEVECO_BASE_MODE,
+    enabled: foregroundTasks().length > 0,
+    priority: 1,
+    bindings: tuiConfig.keybinds.get("session.background"),
+  }))
+
+  const revertInfo = createMemo(() => session()?.revert)
+  const revertMessageID = createMemo(() => revertInfo()?.messageID)
+  const revertMessageIndex = createMemo(() => {
+    const messageID = revertMessageID()
+    if (!messageID) return -1
+    return messages().findIndex((message) => message.id === messageID)
+  })
+
+  const revertDiffFiles = createMemo(() => getRevertDiffFiles(revertInfo()?.diff ?? ""))
+
+  const revertRevertedMessages = createMemo(() => {
+    const messageID = revertMessageID()
+    if (!messageID) return []
+    const index = revertMessageIndex()
+    if (index === -1) return []
+    return messages()
+      .slice(index)
+      .filter((message) => message.role === "user")
+  })
+
+  const revert = createMemo(() => {
+    const info = revertInfo()
+    if (!info) return
+    if (!info.messageID) return
+    return {
+      messageID: info.messageID,
+      reverted: revertRevertedMessages(),
+      diff: info.diff,
+      diffFiles: revertDiffFiles(),
+    }
+  })
+
+  // snap to bottom when session changes
+  createEffect(on(() => route.sessionID, toBottom))
+
+  return (
+    <PathFormatterProvider path={session()?.directory}>
+      <context.Provider
+        value={{
+          get width() {
+            return contentWidth()
+          },
+          sessionID: route.sessionID,
+          conceal,
+          thinkingMode,
+          showThinking,
+          showTimestamps,
+          showDetails,
+          showGenericToolOutput,
+          showTokenUsage,
+          diffWrapMode,
+          providers,
+          sync,
+          tui: tuiConfig,
+        }}
+      >
+        <box flexDirection="row" flexGrow={1} minHeight={0}>
+          <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2} gap={1}>
+            <Show when={session()}>
+              <scrollbox
+                ref={(r) => {
+                  scroll = r
+                  r.verticalScrollBar.on("change", updateScrollEdges)
+                  updateScrollEdges()
+                }}
+                viewportOptions={{
+                  paddingRight: showScrollbar() ? 1 : 0,
+                }}
+                verticalScrollbarOptions={{
+                  paddingLeft: 1,
+                  visible: showScrollbar(),
+                  trackOptions: {
+                    backgroundColor: theme.backgroundElement,
+                    foregroundColor: theme.border,
+                  },
+                }}
+                stickyScroll={true}
+                stickyStart="bottom"
+                flexGrow={1}
+                scrollAcceleration={scrollAcceleration()}
+              >
+                <box height={1} />
+                <Show when={messages().length === 0 && hadMessages()}>
+                  <box width="100%" paddingTop={2} paddingLeft={2} paddingRight={2} flexDirection="column" gap={1}>
+                    <text fg={theme.warning} wrapMode="word">
+                      {t("session.fresh_start")}
+                    </text>
+                    <text fg={theme.textMuted} wrapMode="word">
+                      {"  "}{t("session.help_prompt")}
+                    </text>
+                  </box>
+                </Show>
+                <For each={messages()}>
+                  {(message, index) => (
+                    <Switch>
+                      <Match when={message.id === revert()?.messageID}>
+                        {(function () {
+                          const redoShortcut = useCommandShortcut("session.redo")
+                          const [hover, setHover] = createSignal(false)
+                          const dialog = useDialog()
+
+                          const handleUnrevert = async () => {
+                            const confirmed = await DialogConfirm.show(
+                              dialog,
+                              t("dialog.confirm_redo"),
+                              t("dialog.confirm_redo_message"),
+                            )
+                            if (confirmed) {
+                              keymap.dispatchCommand("session.redo")
+                            }
+                          }
+
+                          return (
+                            <box
+                              onMouseOver={() => setHover(true)}
+                              onMouseOut={() => setHover(false)}
+                              onMouseUp={handleUnrevert}
+                              marginTop={1}
+                              flexShrink={0}
+                              border={["left"]}
+                              customBorderChars={SplitBorder.customBorderChars}
+                              borderColor={theme.backgroundPanel}
+                            >
+                              <box
+                                paddingTop={1}
+                                paddingBottom={1}
+                                paddingLeft={2}
+                                backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+                              >
+                                <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
+                                <text fg={theme.textMuted}>
+                                  <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
+                                </text>
+                                <Show when={revert()!.diffFiles?.length}>
+                                  <box marginTop={1}>
+                                    <For each={revert()!.diffFiles}>
+                                      {(file) => (
+                                        <text fg={theme.text}>
+                                          {file.filename}
+                                          <Show when={file.additions > 0}>
+                                            <span style={{ fg: theme.diffAdded }}> +{file.additions}</span>
+                                          </Show>
+                                          <Show when={file.deletions > 0}>
+                                            <span style={{ fg: theme.diffRemoved }}> -{file.deletions}</span>
+                                          </Show>
+                                        </text>
+                                      )}
+                                    </For>
+                                  </box>
+                                </Show>
+                              </box>
+                            </box>
+                          )
+                        })()}
+                      </Match>
+                      <Match
+                        when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
+                      >
+                        <></>
+                      </Match>
+                      <Match when={message.role === "user"}>
+                        <UserMessage
+                          index={index()}
+                          onMouseUp={() => {
+                            if (renderer.getSelection()?.getSelectedText()) return
+                            dialog.replace(() => (
+                              <DialogMessage
+                                messageID={message.id}
+                                sessionID={route.sessionID}
+                                setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+                              />
+                            ))
+                          }}
+                          message={message as UserMessage}
+                          parts={sync.data.part[message.id] ?? []}
+                          pending={pending()}
+                        />
+                      </Match>
+                      <Match when={message.role === "assistant"}>
+                        <AssistantMessage
+                          last={lastAssistant()?.id === message.id}
+                          message={message as AssistantMessage}
+                          parts={sync.data.part[message.id] ?? []}
+                        />
+                      </Match>
+                    </Switch>
+                  )}
+                </For>
+              </scrollbox>
+              <SlowResponseTip sessionID={route.sessionID} />
+              <Show when={!atTop() || !atBottom()}>
+                <box flexDirection="row" justifyContent="flex-end" gap={4} paddingRight={2} flexShrink={0}>
+                  <Show when={!atTop()}>
+                    <box
+                      onMouseOver={() => setJumpTopHover(true)}
+                      onMouseOut={() => setJumpTopHover(false)}
+                      onMouseUp={() => {
+                        if (!scroll || scroll.isDestroyed) return
+                        scroll.scrollTo(0)
+                      }}
+                    >
+                      <text fg={jumpTopHover() ? theme.text : theme.textMuted}>
+                        {t("session.jump_to_earliest")} ↑
+                      </text>
+                    </box>
+                  </Show>
+                  <Show when={!atBottom()}>
+                    <box
+                      onMouseOver={() => setJumpHover(true)}
+                      onMouseOut={() => setJumpHover(false)}
+                      onMouseUp={() => {
+                        if (!scroll || scroll.isDestroyed) return
+                        scroll.scrollTo(scroll.scrollHeight)
+                      }}
+                    >
+                      <text fg={jumpHover() ? theme.text : theme.textMuted}>
+                        {t("session.jump_to_latest")} ↓
+                      </text>
+                    </box>
+                  </Show>
+                </box>
+              </Show>
+              <box flexShrink={0}>
+                {(() => {
+                  const debugStateActive = createMemo(() => sync.data.debug_state[route.sessionID]?.state === "set")
+                  return (
+                    <Show when={debugStateActive()}>
+                      <box
+                        flexDirection="row"
+                        justifyContent="flex-end"
+                        paddingRight={2}
+                        paddingTop={1}
+                        paddingBottom={1}
+                        flexShrink={0}
+                      >
+                        <text>
+                          <span style={{ fg: theme.accent, bold: true }}>Debug</span>
+                          <span style={{ fg: theme.textMuted }}> {t("debug_state.exit_hint")}</span>
+                        </text>
+                      </box>
+                    </Show>
+                  )
+                })()}
+                <Show when={permissions().length > 0}>
+                  <PermissionPrompt
+                    request={permissions()[0]}
+                    directory={sync.session.get(permissions()[0].sessionID)?.directory}
+                  />
+                </Show>
+                <Show when={permissions().length === 0 && questions().length > 0}>
+                  <QuestionPrompt
+                    request={questions()[0]}
+                    directory={sync.session.get(questions()[0].sessionID)?.directory}
+                  />
+                </Show>
+                <Show when={session()?.parentID}>
+                  <SubagentFooter />
+                </Show>
+                <Show when={visible() && !btw.state().open}>
+                  <pluginRuntime.Slot
+                    name="session_prompt"
+                    mode="replace"
+                    session_id={route.sessionID}
+                    visible={visible()}
+                    disabled={disabled()}
+                    on_submit={toBottom}
+                    ref={bind}
+                  >
+                    <Prompt
+                      visible={visible()}
+                      ref={bind}
+                      disabled={disabled()}
+                      onSubmit={() => {
+                        toBottom()
+                      }}
+                      sessionID={route.sessionID}
+                      right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
+                    />
+                  </pluginRuntime.Slot>
+                </Show>
+                <Show when={btw.state().open}>
+                  <BtwPanel width={contentWidth()} />
+                </Show>
+              </box>
+            </Show>
+            <Toast />
+          </box>
+          <Show when={sidebarVisible()}>
+            <Switch>
+              <Match when={wide()}>
+                <Sidebar sessionID={route.sessionID} />
+              </Match>
+              <Match when={!wide()}>
+                <box
+                  position="absolute"
+                  top={0}
+                  left={0}
+                  right={0}
+                  bottom={0}
+                  alignItems="flex-end"
+                  backgroundColor={RGBA.fromInts(0, 0, 0, 70)}
+                >
+                  <Sidebar sessionID={route.sessionID} />
+                </box>
+              </Match>
+            </Switch>
+          </Show>
+        </box>
+      </context.Provider>
+    </PathFormatterProvider>
+  )
+}
+
+const MIME_BADGE: Record<string, string> = {
+  "text/plain": "txt",
+  "image/png": "img",
+  "image/jpeg": "img",
+  "image/gif": "img",
+  "image/webp": "img",
+  "application/pdf": "pdf",
+  "application/x-directory": "dir",
+}
+
+function UserMessage(props: {
+  message: UserMessage
+  parts: Part[]
+  onMouseUp: () => void
+  index: number
+  pending?: number
+}) {
+  const ctx = use()
+  const local = useLocal()
+  const text = createMemo(() => {
+    const texts = props.parts
+      .map((x) => {
+        if (x.type === "text" && !x.synthetic) {
+          return x.text
+        }
+        return null
+      })
+      .filter(Boolean)
+    return texts.join("\n\n")
+  })
+  const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
+  const { theme } = useTheme()
+  const data = useData()
+  const skillMatch = createMemo(() => matchSkillExpansion(text(), data.location.skill.list()))
+  const [hover, setHover] = createSignal(false)
+  const queued = createMemo(() => props.pending !== undefined && props.index > props.pending)
+  const color = createMemo(() => local.agent.color(props.message.agent))
+  const queuedFg = createMemo(() => selectedForeground(theme, color()))
+  const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
+
+  const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const snip = createMemo(() => props.parts.find((x) => x.type === "snip"))
+  const debugState = createMemo(() => props.parts.find((x) => x.type === "debug-state"))
+
+  return (
+    <>
+      <Show when={text()}>
+        <box
+          id={props.message.id}
+          ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+          border={["left"]}
+          borderColor={color()}
+          customBorderChars={SplitBorder.customBorderChars}
+          marginTop={props.index === 0 ? 0 : 1}
+        >
+          <box
+            onMouseOver={() => {
+              setHover(true)
+            }}
+            onMouseOut={() => {
+              setHover(false)
+            }}
+            onMouseUp={props.onMouseUp}
+            paddingTop={1}
+            paddingBottom={1}
+            paddingLeft={2}
+            backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+            flexShrink={0}
+          >
+            <Show when={skillMatch()} fallback={<text fg={theme.text}>{text()}</text>}>
+              {(match) => (
+                <text>
+                  <span style={{ bg: theme.syntaxKeyword, fg: selectedForeground(theme, theme.syntaxKeyword), bold: true }}>
+                    {" "}
+                    SKILL{" "}
+                  </span>
+                  <span style={{ fg: theme.text }}>
+                    {" "}
+                    {match().skill.name}
+                    {match().args ? ` ${match().args}` : ""}
+                  </span>
+                </text>
+              )}
+            </Show>
+            <Show when={files().length}>
+              <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
+                <For each={files()}>
+                  {(file) => {
+                    const bg = createMemo(() => {
+                      if (file.mime.startsWith("image/")) return theme.accent
+                      if (file.mime === "application/pdf") return theme.primary
+                      return theme.secondary
+                    })
+                    return (
+                      <text fg={theme.text}>
+                        <span style={{ bg: bg(), fg: theme.background }}> {MIME_BADGE[file.mime] ?? file.mime} </span>
+                        <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename} </span>
+                      </text>
+                    )
+                  }}
+                </For>
+              </box>
+            </Show>
+            <Show
+              when={queued()}
+              fallback={
+                <Show when={ctx.showTimestamps()}>
+                  <text fg={theme.textMuted}>
+                    <span style={{ fg: theme.textMuted }}>
+                      {Locale.todayTimeOrDateTime(props.message.time.created)}
+                    </span>
+                  </text>
+                </Show>
+              }
+            >
+              <text fg={theme.textMuted}>
+                <span style={{ bg: color(), fg: queuedFg(), bold: true }}> QUEUED </span>
+              </text>
+            </Show>
+          </box>
+        </box>
+      </Show>
+      <Show when={compaction()}>
+        <box
+          marginTop={1}
+          border={["top"]}
+          title=" Compaction "
+          titleAlignment="center"
+          borderColor={theme.borderActive}
+        />
+      </Show>
+      <Show when={snip()}>
+        <box
+          marginTop={1}
+          border={["top"]}
+          title=" Snip "
+          titleAlignment="center"
+          borderColor={theme.borderActive}
+        >
+          <box paddingLeft={2} paddingTop={1} paddingBottom={1}>
+            <text fg={theme.textMuted}>
+              Replaced {snip()!.replacedCount} tool result(s) in {snip()!.snippedCount} turn(s) · freed ~{snip()!.tokensFreed} tokens
+            </text>
+          </box>
+        </box>
+      </Show>
+      <Show when={debugState()}>{(part) => <DebugStatePartView part={part()} index={props.index} />}</Show>
+    </>
+  )
+}
+
+function DebugStatePartView(props: { part: DebugStatePart; index?: number; last?: boolean; message?: AssistantMessage }) {
+  const { theme } = useTheme()
+  const { t } = useI18n()
+
+  const headline = createMemo(() => {
+    switch (props.part.state) {
+      case "set":
+        return {
+          icon: "⌖",
+          fg: theme.accent,
+          text: props.part.condition
+            ? t("debug_state.set", { condition: props.part.condition })
+            : t("debug_state.set_empty"),
+        }
+      case "cleared":
+        return {
+          icon: "⌀",
+          fg: theme.textMuted,
+          text: props.part.condition
+            ? t("debug_state.cleared", { condition: props.part.condition })
+            : t("debug_state.cleared_empty"),
+        }
+      case "none":
+        return { icon: "⌀", fg: theme.textMuted, text: t("debug_state.none") }
+      case "status":
+        return {
+          icon: "⌖",
+          fg: theme.accent,
+          text: props.part.condition
+            ? t("debug_state.status", { condition: props.part.condition })
+            : t("debug_state.status_empty"),
+        }
+    }
+    return { icon: "⌀", fg: theme.textMuted, text: t("debug_state.none") }
+  })
+
+  return (
+    <box
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      paddingLeft={3}
+      marginTop={props.index === 0 ? 0 : 1}
+      flexDirection="column"
+      flexShrink={0}
+    >
+      <Show when={props.part.command}>
+        <text fg={theme.textMuted}>{props.part.command}</text>
+      </Show>
+      <text>
+        <span style={{ fg: headline().fg, bold: true }}>{headline().icon} </span>
+        <span style={{ fg: headline().fg }}>{headline().text}</span>
+      </text>
+    </box>
+  )
+}
+
+function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; last: boolean }) {
+  const ctx = use()
+  const local = useLocal()
+  const { theme, subtleSyntax } = useTheme()
+  const { t } = useI18n()
+  const sync = useSync()
+  const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
+  const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
+  const mode = createMemo(() => {
+    if (props.message.mode !== "debug") return props.message.mode
+    return sync.data.debug_state[props.message.sessionID]?.mode ?? props.message.mode
+  })
+
+  const final = createMemo(() => {
+    return props.message.finish && !["tool-calls", "unknown"].includes(props.message.finish)
+  })
+
+  const hasOutput = createMemo(() => {
+    const hasText = props.parts.some((p) => p.type === "text")
+    const hasReasoning = props.parts.some((p) => p.type === "reasoning")
+    return hasText || (hasReasoning && ctx.showThinking())
+  })
+
+  const duration = createMemo(() => {
+    if (!final()) return 0
+    if (!props.message.time.completed) return 0
+    const user = messages().find((x) => x.role === "user" && x.id === props.message.parentID)
+    if (!user || !user.time) return 0
+    return props.message.time.completed - user.time.created
+  })
+
+  const stepFinishes = createMemo(() => {
+    const allMessages = messages()
+    const currentIdx = allMessages.findIndex((m) => m.id === props.message.id)
+    if (currentIdx === -1) return []
+    // Walk backwards from current message to find the preceding user message
+    let userIdx = -1
+    for (let i = currentIdx - 1; i >= 0; i--) {
+      if (allMessages[i].role === "user") {
+        userIdx = i
+        break
+      }
+    }
+    // Collect step-finish parts from all assistant messages in this turn
+    const startIdx = userIdx + 1
+    const result: StepFinishPart[] = []
+    for (let i = startIdx; i <= currentIdx; i++) {
+      const msg = allMessages[i]
+      if (msg.role !== "assistant") continue
+      const parts = sync.data.part[msg.id] ?? []
+      for (const p of parts) {
+        if (p.type === "step-finish") result.push(p)
+      }
+    }
+    return result
+  })
+
+  const allTurnParts = createMemo(() => {
+    const allMessages = messages()
+    const currentIdx = allMessages.findIndex((m) => m.id === props.message.id)
+    if (currentIdx === -1) return []
+    let userIdx = -1
+    for (let i = currentIdx - 1; i >= 0; i--) {
+      if (allMessages[i].role === "user") {
+        userIdx = i
+        break
+      }
+    }
+    const result: Part[] = []
+    for (let i = userIdx + 1; i <= currentIdx; i++) {
+      const msg = allMessages[i]
+      if (msg.role !== "assistant") continue
+      result.push(...(sync.data.part[msg.id] ?? []))
+    }
+    return result
+  })
+
+  const turnComplete = createMemo(() => {
+    return final() || props.message.error?.name === "MessageAbortedError"
+  })
+
+  const childShortcut = useCommandShortcut("session.child.first")
+  const backgroundShortcut = useCommandShortcut("session.background")
+
+  return (
+    <>
+      <For each={props.parts}>
+        {(part, index) => {
+          const component = createMemo(() => PART_MAPPING[part.type as keyof typeof PART_MAPPING])
+          return (
+            <Show when={component()}>
+              <Dynamic
+                last={index() === props.parts.length - 1}
+                component={component()}
+                part={part as any}
+                message={props.message}
+              />
+            </Show>
+          )
+        }}
+      </For>
+      <Show when={props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
+        <box paddingTop={1} paddingLeft={3}>
+          <text fg={theme.text}>
+            {childShortcut()}
+            <span style={{ fg: theme.textMuted }}> view subagents</span>
+            <Show
+              when={
+                sync.data.capabilities.experimentalBackgroundSubagents &&
+                props.parts.some(
+                  (x) =>
+                    x.type === "tool" &&
+                    x.tool === "task" &&
+                    x.state.status === "running" &&
+                    x.state.metadata?.background !== true,
+                )
+              }
+            >
+              <span style={{ fg: theme.textMuted }}> · </span>
+              {backgroundShortcut()}
+              <span style={{ fg: theme.textMuted }}> background</span>
+            </Show>
+          </text>
+        </box>
+      </Show>
+      <SessionError
+        error={props.message.error}
+        providerID={props.message.providerID}
+        onCreate={(element) => alwaysSeparate.add(element)}
+      />
+      {(() => {
+        const queueMsg = createMemo(() => {
+          if (!props.last) return undefined
+          const s = sync.data.session_status?.[props.message.sessionID]
+          if (s?.type !== "retry" || !s.message) return undefined
+          if (!/position\s+\d+.*queue|high demand.*queue/i.test(s.message)) return undefined
+          return s.message
+        })
+        return (
+          <Show when={queueMsg()}>
+            {(msg) => {
+              const match = msg().match(/position\s+(\d+)/i)
+              const position = match ? match[1] : undefined
+              return (
+                <box
+                  border={["left"]}
+                  marginTop={1}
+                  customBorderChars={SplitBorder.customBorderChars}
+                  borderColor="#e0a800"
+                >
+                  <box
+                    paddingTop={1}
+                    paddingBottom={1}
+                    paddingLeft={2}
+                    backgroundColor="#3d3500"
+                  >
+                    <text fg="#e0a800">
+                      <span style={{ bold: true }}>QUEUED </span>
+                      {position ? `You are #${position} in queue. Please wait...` : msg()}
+                    </text>
+                  </box>
+                </box>
+              )
+            }}
+          </Show>
+        )
+      })()}
+      <Switch>
+        <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError"}>
+          <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
+            <Show when={hasOutput() && (final() || props.message.error?.name === "MessageAbortedError")}>
+              <box marginTop={1}>
+                <code
+                  filetype="markdown"
+                  drawUnstyledText={false}
+                  syntaxStyle={subtleSyntax()}
+                  content={t("prompt.ai_generated_content")}
+                  fg={theme.textMuted}
+                />
+              </box>
+            </Show>
+            <text marginTop={1}>
+              <span
+                style={{
+                  fg:
+                    props.message.error?.name === "MessageAbortedError"
+                      ? theme.textMuted
+                      : local.agent.color(props.message.agent),
+                }}
+              >
+                ▣{" "}
+              </span>{" "}
+              <span style={{ fg: theme.text }}>{Locale.titlecase(mode())}</span>
+              <span style={{ fg: theme.textMuted }}> · {model()}</span>
+              <Show when={duration()}>
+                <span style={{ fg: theme.textMuted }}> · {Locale.duration(duration())}</span>
+              </Show>
+              <Show
+                when={
+                  props.message.error?.name === "MessageAbortedError" &&
+                  !fullCancelSessions.has(props.message.sessionID)
+                }
+              >
+                <span style={{ fg: theme.textMuted }}> · interrupted</span>
+              </Show>
+            </text>
+            <Show when={ctx.showTokenUsage() !== "off" && turnComplete() && stepFinishes().length > 0}>
+              <TokenUsage
+                steps={stepFinishes()}
+                allTurnParts={allTurnParts()}
+                isVerbose={ctx.showTokenUsage() === "verbose"}
+                t={t}
+                theme={theme}
+              />
+            </Show>
+          </box>
+        </Match>
+      </Switch>
+    </>
+  )
+}
+
+function TokenUsage(props: {
+  steps: StepFinishPart[]
+  allTurnParts: Part[]
+  isVerbose: boolean
+  t: ReturnType<typeof useI18n>["t"]
+  theme: ReturnType<typeof useTheme>["theme"]
+}) {
+  const INDENT = " ".repeat(1 + Bun.stringWidth("◈ "))
+  const fmt = (n: number) => n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+  const padEnd = (s: string, w: number) => s + " ".repeat(Math.max(0, w - Bun.stringWidth(s)))
+  const padStart = (s: string, w: number) => " ".repeat(Math.max(0, w - Bun.stringWidth(s))) + s
+  const formatRow = (cells: string[]) => INDENT + cells.join("  ")
+
+  const stepH = createMemo(() => props.t("session.token_usage_step"))
+  const newH = createMemo(() => props.t("session.token_usage_new"))
+  const cachedH = createMemo(() => props.t("session.token_usage_cached"))
+  const totalH = createMemo(() => props.t("session.token_usage_total"))
+
+  const rows = createMemo(() => props.steps.map((s) => ({
+    step: s.reason === "tool-calls" ? "tool-call" : s.reason,
+    newTokens: s.tokens.input + s.tokens.cache.write + s.tokens.output + s.tokens.reasoning,
+    cached: s.tokens.cache.read,
+    total: s.tokens.input + s.tokens.cache.write + s.tokens.output + s.tokens.reasoning + s.tokens.cache.read,
+  })))
+
+  const stepW = createMemo(() => Math.max(
+    Bun.stringWidth(stepH()),
+    ...rows().map((r) => Bun.stringWidth(r.step)),
+  ))
+  const numW = createMemo(() => Math.max(
+    Bun.stringWidth(newH()),
+    Bun.stringWidth(cachedH()),
+    Bun.stringWidth(totalH()),
+    ...rows().flatMap((r) => [fmt(r.newTokens).length, fmt(r.cached).length, fmt(r.total).length]),
+  ))
+  const dataRow = (r: ReturnType<typeof rows>[number]) =>
+    formatRow([padEnd(r.step, stepW()), padStart(fmt(r.newTokens), numW()), padStart(fmt(r.cached), numW()), padStart(fmt(r.total), numW())])
+  const headerRow = createMemo(() =>
+    formatRow([padEnd(stepH(), stepW()), padStart(newH(), numW()), padStart(cachedH(), numW()), padStart(totalH(), numW())]),
+  )
+
+  const toolsByStep = createMemo(() =>
+    props.isVerbose ? collectToolsByStep(props.steps, props.allTurnParts) : [],
+  )
+  const globalMaxToolW = createMemo(() =>
+    props.isVerbose
+      ? Math.max(0, ...toolsByStep().flatMap((tcs) => tcs.map((tc) => Bun.stringWidth(tc.tool))))
+      : 0,
+  )
+
+  return (
+    <>
+      <text marginTop={1} fg={props.theme.textMuted}>
+        {" "}{props.t("session.token_usage_title")}
+      </text>
+      <text fg={props.theme.textMuted}>
+        <span style={{ italic: true, fg: props.theme.textMuted }}>
+          {headerRow()}
+        </span>
+      </text>
+      <For each={rows()}>
+        {(r, i) => {
+          const tools = createMemo(() => toolsByStep()[i()] ?? [])
+          const cacheBust = createMemo(() => i() > 0 ? rows()[i() - 1].cached - r.cached : 0)
+          return (
+            <>
+              <text fg={props.theme.textMuted}>{dataRow(r)}</text>
+              <For each={tools()}>
+                {(tc) => {
+                  const paddedTool = padEnd(tc.tool, globalMaxToolW())
+                  const detail = tc.input ?? ""
+                  return (
+                    <box paddingLeft={4} flexDirection="row">
+                      <text fg={props.theme.info} wrapMode="none">
+                        {"→ "}{paddedTool}{detail ? " " : ""}
+                      </text>
+                      <Show when={detail}>
+                        <text fg={props.theme.info} flexGrow={1}>
+                          {detail}
+                        </text>
+                      </Show>
+                    </box>
+                  )
+                }}
+              </For>
+              <Show when={i() > 0 && cacheBust() > 0}>
+                <text fg={props.theme.warning}>
+                  {INDENT}{props.t("session.token_usage_cache_bust", { count: fmt(cacheBust()) })}
+                </text>
+              </Show>
+            </>
+          )
+        }}
+      </For>
+    </>
+  )
+}
+
+function collectToolsByStep(
+  steps: StepFinishPart[],
+  turnParts: Part[],
+): Array<Array<{ tool: string; input: string }>> {
+  const stepStarts = turnParts.filter((p) => p.type === "step-start")
+  return steps.map((step, i) => {
+    const startIdx = stepStarts[i]?.id ? turnParts.findIndex((p) => p.id === stepStarts[i].id) : -1
+    const endIdx = turnParts.findIndex((p) => p.id === step.id)
+    if (startIdx < 0 || endIdx < 0) return []
+    return turnParts.slice(startIdx + 1, endIdx).flatMap((p) => {
+      if (p.type !== "tool") return []
+      const title =
+        (p.state.status === "completed" || p.state.status === "running") ? p.state.title : undefined
+      return [{ tool: p.tool, input: title ?? input(p.state.input ?? {}) }]
+    })
+  })
+}
+
+const PART_MAPPING = {
+  text: TextPart,
+  tool: ToolPart,
+  reasoning: ReasoningPart,
+  "debug-state": DebugStatePartView,
+}
+
+const INLINE_TOOL_ICON_WIDTH = 2
+
+function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: AssistantMessage }) {
+  const { theme, syntax, subtleSyntax } = useTheme()
+  const ctx = use()
+  const [expanded, setExpanded] = createSignal(false)
+
+  const content = createMemo(() => {
+    return props.part.text.replace("[REDACTED]", "").trim()
+  })
+  const isDone = createMemo(() => props.part.time.end !== undefined)
+  const inMinimal = createMemo(() => ctx.thinkingMode() === "hide")
+  const duration = createMemo(() => {
+    const end = props.part.time.end
+    return end === undefined ? 0 : Math.max(0, end - props.part.time.start)
+  })
+  const summary = createMemo(() => reasoningSummary(content()))
+
+  const toggle = () => {
+    if (!inMinimal()) return
+    setExpanded((prev) => !prev)
+  }
+
+  return (
+    <Show when={content()}>
+      <box
+        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+        paddingLeft={3}
+        marginTop={1}
+        flexDirection="column"
+        flexShrink={0}
+      >
+        <box onMouseUp={toggle}>
+          <ReasoningHeader
+            toggleable={inMinimal()}
+            open={!inMinimal() || expanded()}
+            done={isDone()}
+            title={summary().title}
+            duration={isDone() ? Locale.duration(duration()) : undefined}
+          />
+        </box>
+        <Show when={(!inMinimal() || expanded()) && summary().body}>
+          <box
+            id={"text-" + props.part.id}
+            paddingLeft={inMinimal() ? 2 : 0}
+            marginTop={1}
+            flexDirection="column"
+            border={["left"]}
+            customBorderChars={SplitBorder.customBorderChars}
+            borderColor={theme.backgroundElement}
+            flexShrink={0}
+          >
+            <code
+              filetype="markdown"
+              drawUnstyledText={false}
+              streaming={true}
+              syntaxStyle={subtleSyntax()}
+              content={summary().body}
+              conceal={ctx.conceal()}
+              fg={theme.textMuted}
+            />
+          </box>
+        </Show>
+      </box>
+    </Show>
+  )
+}
+
+function ReasoningHeader(props: {
+  toggleable: boolean
+  open: boolean
+  done: boolean
+  title: string | null
+  duration?: string
+}) {
+  const { theme } = useTheme()
+  const fg = () =>
+    props.open
+      ? RGBA.fromValues(theme.warning.r, theme.warning.g, theme.warning.b, theme.thinkingOpacity)
+      : theme.warning
+
+  return (
+    <Switch>
+      <Match when={!props.done}>
+        <box flexDirection="row">
+          <Spinner color={fg()}>{props.title ? "Thinking: " + props.title : "Thinking"}</Spinner>
+        </box>
+      </Match>
+      <Match when={true}>
+        <text fg={fg()} wrapMode="none">
+          <Show when={props.toggleable}>
+            <span>{props.open ? "- " : "+ "}</span>
+          </Show>
+          <span>Thought</span>
+          <Show when={props.title || props.duration}>
+            <span>: </span>
+          </Show>
+          <Show when={props.title}>
+            <span>{props.title}</span>
+          </Show>
+          <Show when={props.duration}>
+            <span>
+              {props.title ? " · " : ""}
+              {props.duration}
+            </span>
+          </Show>
+        </text>
+      </Match>
+    </Switch>
+  )
+}
+
+function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage }) {
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  return (
+    <Show when={props.part.text.trim()}>
+      <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} marginTop={1} flexShrink={0}>
+        <markdown
+          syntaxStyle={syntax()}
+          streaming={true}
+          internalBlockMode="top-level"
+          content={props.part.text.trim()}
+          tableOptions={{ style: "grid" }}
+          conceal={ctx.conceal()}
+          fg={theme.markdownText}
+          bg={theme.background}
+        />
+      </box>
+    </Show>
+  )
+}
+
+// Pending messages moved to individual tool pending functions
+
+function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMessage }) {
+  const ctx = use()
+  const display = createMemo(() => toolDisplay(props.part.tool))
+
+  // Hide tool if showDetails is false and tool completed successfully
+  const shouldHide = createMemo(() => {
+    if (ctx.showDetails()) return false
+    if (props.part.state.status !== "completed") return false
+    return true
+  })
+
+  const toolprops = {
+    get metadata() {
+      return props.part.state.status === "pending" ? {} : (props.part.state.metadata ?? {})
+    },
+    get input() {
+      return props.part.state.input ?? {}
+    },
+    get output() {
+      return props.part.state.status === "completed" ? props.part.state.output : undefined
+    },
+    get tool() {
+      return props.part.tool
+    },
+    get part() {
+      return props.part
+    },
+  }
+
+  return (
+    <Show when={!shouldHide()}>
+      <Switch>
+        <Match when={display() === "bash"}>
+          <Shell {...toolprops} />
+        </Match>
+        <Match when={display() === "glob"}>
+          <Glob {...toolprops} />
+        </Match>
+        <Match when={display() === "read"}>
+          <Read {...toolprops} />
+        </Match>
+        <Match when={display() === "grep"}>
+          <Grep {...toolprops} />
+        </Match>
+        <Match when={display() === "webfetch"}>
+          <WebFetch {...toolprops} />
+        </Match>
+        <Match when={display() === "websearch"}>
+          <WebSearch {...toolprops} />
+        </Match>
+        <Match when={display() === "write"}>
+          <Write {...toolprops} />
+        </Match>
+        <Match when={display() === "edit"}>
+          <Edit {...toolprops} />
+        </Match>
+        <Match when={display() === "task"}>
+          <Task {...toolprops} />
+        </Match>
+        <Match when={display() === "apply_patch"}>
+          <ApplyPatch {...toolprops} />
+        </Match>
+        <Match when={display() === "todowrite"}>
+          <TodoWrite {...toolprops} />
+        </Match>
+        <Match when={display() === "question"}>
+          <Question {...toolprops} />
+        </Match>
+        <Match when={display() === "skill"}>
+          <Skill {...toolprops} />
+        </Match>
+        <Match when={true}>
+          <GenericTool {...toolprops} />
+        </Match>
+      </Switch>
+    </Show>
+  )
+}
+
+type ToolProps = {
+  input: Record<string, unknown>
+  metadata: Record<string, unknown>
+  tool: string
+  output?: string
+  part: ToolPart
+}
+function GenericTool(props: ToolProps) {
+  const { t } = useI18n()
+  const { theme } = useTheme()
+  const ctx = use()
+  const output = createMemo(() => props.output?.trim() ?? "")
+  const [expanded, setExpanded] = createSignal(false)
+  const maxLines = 3
+  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6))
+  const collapsed = createMemo(() => collapseToolOutput(output(), maxLines, maxChars()))
+  const limited = createMemo(() => {
+    if (expanded() || !collapsed().overflow) return output()
+    return collapsed().output
+  })
+
+  return (
+    <Show
+      when={props.output && ctx.showGenericToolOutput()}
+      fallback={
+        <InlineTool icon="⚙" pending={t("tool.writing_command")} complete={true} part={props.part}>
+          {props.tool} {input(props.input)}
+        </InlineTool>
+      }
+    >
+      <BlockTool
+        title={`# ${props.tool} ${input(props.input)}`}
+        part={props.part}
+        onClick={collapsed().overflow ? () => setExpanded((prev) => !prev) : undefined}
+      >
+        <box gap={1}>
+          <text fg={theme.text}>{limited()}</text>
+          <Show when={collapsed().overflow}>
+            <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
+          </Show>
+        </box>
+      </BlockTool>
+    </Show>
+  )
+}
+
+function InlineTool(props: {
+  icon: string
+  iconColor?: RGBA
+  color?: RGBA
+  complete: unknown
+  pending: JSX.Element | string
+  failure?: string
+  spinner?: boolean
+  separate?: boolean
+  children: JSX.Element
+  part: ToolPart
+  onClick?: () => void
+}) {
+  const { theme } = useTheme()
+  const ctx = use()
+  const sync = useSync()
+  const renderer = useRenderer()
+  const [hover, setHover] = createSignal(false)
+  const [errorExpanded, setErrorExpanded] = createSignal(false)
+
+  const permission = createMemo(() => {
+    const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
+    if (!callID) return false
+    return callID === props.part.callID
+  })
+
+  const error = createMemo(() => (props.part.state.status === "error" ? props.part.state.error : undefined))
+
+  const denied = createMemo(
+    () =>
+      error()?.includes("QuestionRejectedError") ||
+      error()?.includes("rejected permission") ||
+      error()?.includes("specified a rule") ||
+      error()?.includes("user dismissed"),
+  )
+
+  const failed = createMemo(() => Boolean(error() && !denied()))
+  const clickable = createMemo(() => Boolean(props.onClick || failed()))
+  const fg = createMemo(() => {
+    if (props.color) return props.color
+    if (permission()) return theme.warning
+    if (failed()) return theme.error
+    if (hover() && props.onClick) return theme.text
+    if (props.complete) return theme.textMuted
+    return theme.text
+  })
+
+  return (
+    <InlineToolRow
+      icon={props.icon}
+      iconColor={props.iconColor}
+      color={fg()}
+      errorColor={theme.error}
+      failed={failed()}
+      denied={Boolean(denied())}
+      error={error()}
+      errorExpanded={errorExpanded()}
+      complete={props.complete}
+      pending={props.pending}
+      failure={props.failure}
+      spinner={props.spinner}
+      separate={props.separate}
+      onMouseOver={() => clickable() && setHover(true)}
+      onMouseOut={() => setHover(false)}
+      onMouseUp={() => {
+        if (renderer.getSelection()?.getSelectedText()) return
+        if (failed()) {
+          setErrorExpanded((value) => !value)
+          return
+        }
+        props.onClick?.()
+      }}
+    >
+      {props.children}
+    </InlineToolRow>
+  )
+}
+
+export function InlineToolRow(props: {
+  icon: string
+  iconColor?: RGBA
+  color?: RGBA
+  errorColor?: RGBA
+  failed?: boolean
+  denied?: boolean
+  error?: string
+  errorExpanded?: boolean
+  complete: unknown
+  pending: JSX.Element | string
+  failure?: string
+  spinner?: boolean
+  separate?: boolean
+  children: JSX.Element
+  onMouseOver?: () => void
+  onMouseOut?: () => void
+  onMouseUp?: () => void
+}) {
+  return (
+    <box
+      paddingLeft={3}
+      onMouseOver={props.onMouseOver}
+      onMouseOut={props.onMouseOut}
+      onMouseUp={props.onMouseUp}
+      ref={(el: BoxRenderable) => {
+        if (props.separate) alwaysSeparate.add(el)
+        setPreLayoutSiblingMargin(el, (previous) => {
+          return props.separate ||
+            (previous instanceof BoxRenderable && (previous.height > 1 || alwaysSeparate.has(previous)))
+            ? 1
+            : 0
+        })
+      }}
+    >
+      <Switch>
+        <Match when={props.spinner}>
+          <Spinner color={props.color} children={props.children} />
+        </Match>
+        <Match when={true}>
+          <Show
+            fallback={
+              <box paddingLeft={3} flexDirection="row">
+                <text fg={props.color} attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}>~ </text>
+                {typeof props.pending === "string"
+                  ? <text fg={props.color} attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}>{props.pending}</text>
+                  : props.pending}
+              </box>
+            }
+            when={props.complete || props.failed}
+          >
+            <box flexDirection="row">
+              <text
+                width={INLINE_TOOL_ICON_WIDTH}
+                fg={props.failed ? props.errorColor : (props.iconColor ?? props.color)}
+                attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+              >
+                {props.icon}
+              </text>
+              <text
+                flexGrow={1}
+                fg={props.failed ? props.errorColor : props.color}
+                attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
+              >
+                {props.failed && !props.complete ? (props.failure ?? props.children) : props.children}
+              </text>
+            </box>
+          </Show>
+        </Match>
+      </Switch>
+      <Show when={props.failed && props.errorExpanded}>
+        <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
+          <text fg={props.errorColor}>{props.error}</text>
+        </box>
+      </Show>
+    </box>
+  )
+}
+
+function BlockTool(props: {
+  title: string
+  children: JSX.Element
+  onClick?: () => void
+  part?: ToolPart
+  spinner?: boolean
+}) {
+  const { theme } = useTheme()
+  const renderer = useRenderer()
+  const [hover, setHover] = createSignal(false)
+  const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
+  return (
+    <box
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      border={["left"]}
+      paddingTop={1}
+      paddingBottom={1}
+      paddingLeft={2}
+      marginTop={1}
+      gap={1}
+      backgroundColor={hover() ? theme.backgroundMenu : theme.backgroundPanel}
+      customBorderChars={SplitBorder.customBorderChars}
+      borderColor={theme.background}
+      onMouseOver={() => props.onClick && setHover(true)}
+      onMouseOut={() => setHover(false)}
+      onMouseUp={() => {
+        if (renderer.getSelection()?.getSelectedText()) return
+        props.onClick?.()
+      }}
+    >
+      <Show
+        when={props.spinner}
+        fallback={
+          <text paddingLeft={3} fg={theme.textMuted}>
+            {props.title}
+          </text>
+        }
+      >
+        <Spinner color={theme.textMuted}>{props.title.replace(/^# /, "")}</Spinner>
+      </Show>
+      {props.children}
+      <Show when={error()}>
+        <text fg={theme.error}>{error()}</text>
+      </Show>
+    </box>
+  )
+}
+
+function Shell(props: ToolProps) {
+  const { t } = useI18n()
+  const { theme } = useTheme()
+  const pathFormatter = usePathFormatter()
+  const ctx = use()
+  const isRunning = createMemo(() => props.part.state.status === "running")
+  const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
+  const [expanded, setExpanded] = createSignal(false)
+  const maxLines = 10
+  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6))
+  const collapsed = createMemo(() => collapseToolOutput(output(), maxLines, maxChars()))
+  const limited = createMemo(() => {
+    if (expanded() || !collapsed().overflow) return output()
+    return collapsed().output
+  })
+
+  const workdirDisplay = createMemo(() => {
+    const workdir = stringValue(props.input.workdir)
+    if (!workdir || workdir === ".") return undefined
+    return pathFormatter.format(workdir)
+  })
+
+  const title = createMemo(() => {
+    const desc = stringValue(props.input.description) ?? "Shell"
+    const wd = workdirDisplay()
+    if (!wd) return `# ${desc}`
+    if (desc.includes(wd)) return `# ${desc}`
+    return `# ${desc} in ${wd}`
+  })
+
+  return (
+    <Switch>
+      <Match when={stringValue(props.metadata.output) !== undefined}>
+        <BlockTool
+          title={title()}
+          part={props.part}
+          spinner={isRunning()}
+          onClick={collapsed().overflow ? () => setExpanded((prev) => !prev) : undefined}
+        >
+          <box gap={1}>
+            <text fg={theme.text}>$ {stringValue(props.input.command)}</text>
+            <Show when={output()}>
+              <text fg={theme.text}>{limited()}</text>
+            </Show>
+            <Show when={collapsed().overflow}>
+              <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
+            </Show>
+          </box>
+        </BlockTool>
+      </Match>
+      <Match when={true}>
+        <InlineTool icon="$" pending={t("tool.writing_command")} complete={stringValue(props.input.command)} part={props.part}>
+          {stringValue(props.input.command)}
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function Write(props: ToolProps) {
+  const { t } = useI18n()
+  const { theme, syntax } = useTheme()
+  const pathFormatter = usePathFormatter()
+  const code = createMemo(() => {
+    return stringValue(props.input.content) ?? ""
+  })
+
+  const pendingText = createMemo(() => {
+    if (props.part.state.status !== "pending") return t("tool.preparing_write")
+    const raw = props.part.state.raw as string | undefined
+    if (!raw) return t("tool.preparing_write")
+    const added = countStreamedLines(raw, "content")
+    if (added === 0) return t("tool.preparing_write")
+    return <>
+      <text fg={theme.text}>{t("tool.preparing_write")} </text>
+      <text fg={theme.diffHighlightAdded}>+{added}</text>
+      <text fg={theme.textMuted}> {t("tool.line_unit")}</text>
+    </>
+  })
+
+  return (
+    <Switch>
+      <Match when={props.metadata.diagnostics !== undefined}>
+        <BlockTool title={"# Wrote " + pathFormatter.format(stringValue(props.input.filePath))} part={props.part}>
+          <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
+            <code
+              conceal={false}
+              fg={theme.text}
+              filetype={filetype(stringValue(props.input.filePath))}
+              syntaxStyle={syntax()}
+              content={code()}
+            />
+          </line_number>
+          <Diagnostics diagnostics={props.metadata.diagnostics} filePath={stringValue(props.input.filePath) ?? ""} />
+        </BlockTool>
+      </Match>
+      <Match when={true}>
+        <InlineTool
+          icon="←"
+          pending={pendingText()}
+          complete={stringValue(props.input.filePath)}
+          part={props.part}
+        >
+          Write {pathFormatter.format(stringValue(props.input.filePath))}
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function Glob(props: ToolProps) {
+  const { t } = useI18n()
+  const pathFormatter = usePathFormatter()
+  return (
+    <InlineTool icon="✱" pending={t("tool.finding_files")} complete={stringValue(props.input.pattern)} part={props.part}>
+      Glob "{stringValue(props.input.pattern)}"{" "}
+      <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+      <Show when={numberValue(props.metadata.count)}>
+        ({numberValue(props.metadata.count)} {numberValue(props.metadata.count) === 1 ? "match" : "matches"})
+      </Show>
+    </InlineTool>
+  )
+}
+
+function Read(props: ToolProps) {
+  const { t } = useI18n()
+  const { theme } = useTheme()
+  const pathFormatter = usePathFormatter()
+  const isRunning = createMemo(() => props.part.state.status === "running")
+  const loaded = createMemo(() => {
+    if (props.part.state.status !== "completed") return []
+    if (props.part.state.time.compacted) return []
+    const value = props.metadata.loaded
+    if (!value || !Array.isArray(value)) return []
+    return value.filter((p): p is string => typeof p === "string")
+  })
+  return (
+    <>
+      <InlineTool
+        icon="→"
+        pending={t("tool.reading_file")}
+        complete={stringValue(props.input.filePath)}
+        spinner={isRunning()}
+        part={props.part}
+      >
+        Read {pathFormatter.format(stringValue(props.input.filePath))} {input(props.input, ["filePath"])}
+      </InlineTool>
+      <For each={loaded()}>
+        {(filepath) => (
+          <box paddingLeft={3}>
+            <text paddingLeft={3} fg={theme.textMuted}>
+              ↳ Loaded {pathFormatter.format(filepath)}
+            </text>
+          </box>
+        )}
+      </For>
+    </>
+  )
+}
+
+function Grep(props: ToolProps) {
+  const { t } = useI18n()
+  const pathFormatter = usePathFormatter()
+  return (
+    <InlineTool icon="✱" pending={t("tool.searching_content")} complete={stringValue(props.input.pattern)} part={props.part}>
+      Grep "{stringValue(props.input.pattern)}"{" "}
+      <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+      <Show when={numberValue(props.metadata.matches)}>
+        ({numberValue(props.metadata.matches)} {numberValue(props.metadata.matches) === 1 ? "match" : "matches"})
+      </Show>
+    </InlineTool>
+  )
+}
+
+function WebFetch(props: ToolProps) {
+  const { t } = useI18n()
+  return (
+    <InlineTool icon="%" pending={t("tool.fetching_web")} complete={stringValue(props.input.url)} part={props.part}>
+      WebFetch {stringValue(props.input.url)}
+    </InlineTool>
+  )
+}
+
+function WebSearch(props: ToolProps) {
+  const { t } = useI18n()
+  return (
+    <InlineTool icon="◈" pending={t("tool.searching_web")} complete={stringValue(props.input.query)} part={props.part}>
+      {webSearchProviderLabel(props.metadata.provider)} "{stringValue(props.input.query)}"{" "}
+      <Show when={numberValue(props.metadata.numResults)}>({numberValue(props.metadata.numResults)} results)</Show>
+    </InlineTool>
+  )
+}
+
+function Task(props: ToolProps) {
+  const { t } = useI18n()
+  const { theme } = useTheme()
+  const { navigate } = useRoute()
+  const sync = useSync()
+  const dialog = useDialog()
+
+  onMount(() => {
+    const sessionID = stringValue(props.metadata.sessionId)
+    if (sessionID && !sync.data.message[sessionID]?.length) void sync.session.sync(sessionID)
+  })
+
+  const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
+  const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
+
+  const tools = createMemo(() => {
+    return messages().flatMap((msg) =>
+      (sync.data.part[msg.id] ?? [])
+        .filter((part): part is ToolPart => part.type === "tool")
+        .map((part) => ({ tool: part.tool, state: part.state })),
+    )
+  })
+
+  const current = createMemo(() =>
+    tools().findLast((x) => (x.state.status === "running" || x.state.status === "completed") && x.state.title),
+  )
+
+  const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
+  const isRunning = createMemo(() => {
+    const value = status()
+    return (
+      props.part.state.status === "running" ||
+      (props.metadata.background === true && value !== undefined && value.type !== "idle")
+    )
+  })
+  const retry = createMemo(() => {
+    const value = status()
+    if (value?.type !== "retry") return
+    return value
+  })
+
+  const duration = createMemo(() => {
+    const first = messages().find((x) => x.role === "user")?.time.created
+    const assistant = messages().findLast((x) => x.role === "assistant")?.time.completed
+    if (!first || !assistant) return 0
+    return assistant - first
+  })
+
+  const content = createMemo(() => {
+    const description = stringValue(props.input.description)
+    if (!description) return ""
+    let content = [
+      formatSubagentTitle(
+        Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
+        description,
+        props.metadata.background === true,
+      ),
+    ]
+
+    const retrying = retry()
+    if (isRunning() && retrying) {
+      content.push(`↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80))}`)
+    } else if (isRunning() && tools().length > 0) {
+      if (current()) {
+        const state = current()!.state
+        const title = state.status === "running" || state.status === "completed" ? state.title : undefined
+        content.push(`↳ ${Locale.titlecase(current()!.tool)} ${title}`)
+      } else content.push(`↳ ${formatSubagentToolcalls(tools().length)}`)
+    }
+
+    if (!isRunning() && props.part.state.status === "completed") {
+      content.push(`↳ ${formatCompletedSubagentDetail(tools().length, Locale.duration(duration()))}`)
+    }
+
+    return content.join("\n")
+  })
+
+  return (
+    <InlineTool
+      icon={props.part.state.status === "completed" ? "✓" : "│"}
+      separate={true}
+      color={retry() ? theme.error : undefined}
+      spinner={isRunning()}
+      complete={stringValue(props.input.description)}
+      pending={t("tool.delegating")}
+      part={props.part}
+      onClick={() => {
+        if (sessionID()) {
+          navigate({ type: "session", sessionID: sessionID()! })
+        }
+        const status = retry()
+        if (status) void DialogAlert.show(dialog, t("dialog.retry_error"), status.message)
+      }}
+    >
+      {content()}
+    </InlineTool>
+  )
+}
+
+export function formatSubagentToolcalls(count: number) {
+  return `${count} toolcall${count === 1 ? "" : "s"}`
+}
+
+export function formatSubagentTitle(agent: string, description: string, background: boolean) {
+  return `${agent} Task${background ? " (background)" : ""} — ${description}`
+}
+
+export function formatSubagentRetry(attempt: number, message: string) {
+  return `Retrying (attempt ${attempt}) · ${message}`
+}
+
+export function formatCompletedSubagentDetail(toolcalls: number, duration: string) {
+  if (toolcalls === 0) return duration
+  return `${formatSubagentToolcalls(toolcalls)} · ${duration}`
+}
+
+function Edit(props: ToolProps) {
+  const { t } = useI18n()
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  const pathFormatter = usePathFormatter()
+
+  const view = createMemo(() => {
+    const diffStyle = ctx.tui.diff_style
+    if (diffStyle === "stacked") return "unified"
+    // Default to "auto" behavior
+    return ctx.width > 120 ? "split" : "unified"
+  })
+
+  const ft = createMemo(() => filetype(stringValue(props.input.filePath)))
+
+  const diffContent = createMemo(() => stringValue(props.metadata.diff) ?? "")
+
+  const pendingText = createMemo(() => {
+    if (props.part.state.status !== "pending") return t("tool.preparing_edit")
+    const raw = props.part.state.raw as string | undefined
+    if (!raw) return t("tool.preparing_edit")
+    const { added, removed } = countStreamedEditLines(raw)
+    if (added === 0 && removed === 0) return t("tool.preparing_edit")
+    return <>
+      <text fg={theme.text}>{t("tool.preparing_edit")} </text>
+      <text fg={theme.diffHighlightAdded}>+{added}</text>
+      <text fg={theme.text}> </text>
+      <text fg={theme.diffHighlightRemoved}>-{removed}</text>
+      <text fg={theme.textMuted}> {t("tool.line_unit")}</text>
+    </>
+  })
+
+  return (
+    <Switch>
+      <Match when={stringValue(props.metadata.diff) !== undefined}>
+        <BlockTool title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath))} part={props.part}>
+          <box paddingLeft={1}>
+            <diff
+              diff={diffContent()}
+              view={view()}
+              filetype={ft()}
+              syntaxStyle={syntax()}
+              showLineNumbers={true}
+              width="100%"
+              wrapMode={ctx.diffWrapMode()}
+              fg={theme.text}
+              addedBg={theme.diffAddedBg}
+              removedBg={theme.diffRemovedBg}
+              contextBg={theme.diffContextBg}
+              addedSignColor={theme.diffHighlightAdded}
+              removedSignColor={theme.diffHighlightRemoved}
+              lineNumberFg={theme.diffLineNumber}
+              lineNumberBg={theme.diffContextBg}
+              addedLineNumberBg={theme.diffAddedLineNumberBg}
+              removedLineNumberBg={theme.diffRemovedLineNumberBg}
+            />
+          </box>
+          <Diagnostics diagnostics={props.metadata.diagnostics} filePath={stringValue(props.input.filePath) ?? ""} />
+        </BlockTool>
+      </Match>
+      <Match when={true}>
+        <InlineTool icon="←" pending={pendingText()} complete={stringValue(props.input.filePath)} part={props.part}>
+          Edit {pathFormatter.format(stringValue(props.input.filePath))} {input({ replaceAll: props.input.replaceAll })}
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function ApplyPatch(props: ToolProps) {
+  const { t } = useI18n()
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  const pathFormatter = usePathFormatter()
+
+  const files = createMemo(() => parseApplyPatchFiles(props.metadata.files))
+
+  const view = createMemo(() => {
+    const diffStyle = ctx.tui.diff_style
+    if (diffStyle === "stacked") return "unified"
+    return ctx.width > 120 ? "split" : "unified"
+  })
+
+  function Diff(p: { diff: string; filePath: string }) {
+    return (
+      <box paddingLeft={1}>
+        <diff
+          diff={p.diff}
+          view={view()}
+          filetype={filetype(p.filePath)}
+          syntaxStyle={syntax()}
+          showLineNumbers={true}
+          width="100%"
+          wrapMode={ctx.diffWrapMode()}
+          fg={theme.text}
+          addedBg={theme.diffAddedBg}
+          removedBg={theme.diffRemovedBg}
+          contextBg={theme.diffContextBg}
+          addedSignColor={theme.diffHighlightAdded}
+          removedSignColor={theme.diffHighlightRemoved}
+          lineNumberFg={theme.diffLineNumber}
+          lineNumberBg={theme.diffContextBg}
+          addedLineNumberBg={theme.diffAddedLineNumberBg}
+          removedLineNumberBg={theme.diffRemovedLineNumberBg}
+        />
+      </box>
+    )
+  }
+
+  function title(file: { type: string; relativePath: string; filePath: string; deletions: number }) {
+    if (file.type === "delete") return "# Deleted " + file.relativePath
+    if (file.type === "add") return "# Created " + file.relativePath
+    if (file.type === "move") return "# Moved " + pathFormatter.format(file.filePath) + " → " + file.relativePath
+    return "← Patched " + file.relativePath
+  }
+
+  return (
+    <Switch>
+      <Match when={files().length > 0}>
+        <For each={files()}>
+          {(file) => (
+            <BlockTool title={title(file)} part={props.part}>
+              <Show
+                when={file.type !== "delete"}
+                fallback={
+                  <text fg={theme.diffRemoved}>
+                    -{file.deletions} line{file.deletions !== 1 ? "s" : ""}
+                  </text>
+                }
+              >
+                <Diff diff={file.patch} filePath={file.filePath} />
+                <Diagnostics diagnostics={props.metadata.diagnostics} filePath={file.movePath ?? file.filePath} />
+              </Show>
+            </BlockTool>
+          )}
+        </For>
+      </Match>
+      <Match when={true}>
+        <InlineTool icon="%" pending={t("tool.preparing_patch")} failure="Patch failed" complete={false} part={props.part}>
+          Patch
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function TodoWrite(props: ToolProps) {
+  const { t } = useI18n()
+  const todos = createMemo(() => parseTodos(props.input.todos))
+  return (
+    <Switch>
+      <Match when={parseTodos(props.metadata.todos).length}>
+        <BlockTool title="# Todos" part={props.part}>
+          <box>
+            <For each={todos()}>{(todo) => <TodoItem status={todo.status} content={todo.content} />}</For>
+          </box>
+        </BlockTool>
+      </Match>
+      <Match when={true}>
+        <InlineTool
+          icon="⚙"
+          pending={t("tool.updating_todos")}
+          failure="Todo update failed"
+          complete={false}
+          part={props.part}
+        >
+          {t("tool.updating_todos")}
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function Question(props: ToolProps) {
+  const { theme } = useTheme()
+  const questions = createMemo(() => parseQuestions(props.input.questions))
+  const answers = createMemo(() => parseQuestionAnswers(props.metadata.answers))
+  const count = createMemo(() => questions().length)
+
+  function format(answer?: ReadonlyArray<string>) {
+    if (!answer?.length) return "(no answer)"
+    return answer.join(", ")
+  }
+
+  return (
+    <Switch>
+      <Match when={answers()}>
+        <BlockTool title="# Questions" part={props.part}>
+          <box gap={1}>
+            <For each={questions()}>
+              {(q, i) => (
+                <box flexDirection="column">
+                  <text fg={theme.textMuted}>{q.question}</text>
+                  <text fg={theme.text}>{format(answers()?.[i()])}</text>
+                </box>
+              )}
+            </For>
+          </box>
+        </BlockTool>
+      </Match>
+      <Match when={true}>
+        <InlineTool icon="→" pending="Asking questions..." complete={count()} part={props.part}>
+          Asked {count()} question{count() !== 1 ? "s" : ""}
+        </InlineTool>
+      </Match>
+    </Switch>
+  )
+}
+
+function Skill(props: ToolProps) {
+  const { t } = useI18n()
+  return (
+    <InlineTool icon="→" pending={t("tool.loading_skill")} complete={stringValue(props.input.name)} part={props.part}>
+      Skill "{stringValue(props.input.name)}"
+    </InlineTool>
+  )
+}
+
+function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
+  const { theme } = useTheme()
+  const terminalEnvironment = useTuiTerminalEnvironment()
+  const errors = createMemo(() => {
+    const normalized = normalizePath(
+      typeof props.filePath === "string" ? props.filePath : "",
+      terminalEnvironment.platform,
+    )
+    return parseDiagnostics(props.diagnostics, normalized)
+  })
+
+  return (
+    <Show when={errors().length}>
+      <box>
+        <For each={errors()}>
+          {(diagnostic) => (
+            <text fg={theme.error}>
+              Error [{diagnostic.range.start.line + 1}:{diagnostic.range.start.character + 1}] {diagnostic.message}
+            </text>
+          )}
+        </For>
+      </box>
+    </Show>
+  )
+}
+
+function input(input: Record<string, unknown>, omit?: string[]): string {
+  const primitives = Object.entries(input).filter(([key, value]) => {
+    if (omit?.includes(key)) return false
+    return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+  })
+  if (primitives.length === 0) return ""
+  return `[${primitives.map(([key, value]) => `${key}=${value}`).join(", ")}]`
+}
+
+function stringValue(value: unknown) {
+  return typeof value === "string" ? value : undefined
+}
+
+function numberValue(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+const toolDisplays = new Set([
+  "bash",
+  "glob",
+  "read",
+  "grep",
+  "webfetch",
+  "websearch",
+  "write",
+  "edit",
+  "task",
+  "apply_patch",
+  "todowrite",
+  "question",
+  "skill",
+])
+
+export function toolDisplay(tool: string) {
+  return toolDisplays.has(tool) ? tool : "generic"
+}
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return
+  return value as Record<string, unknown>
+}
+
+export function parseApplyPatchFiles(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    const file = recordValue(item)
+    if (!file) return []
+    const type = stringValue(file.type)
+    const relativePath = stringValue(file.relativePath)
+    const filePath = stringValue(file.filePath)
+    const patch = stringValue(file.patch)
+    const deletions = numberValue(file.deletions)
+    if (!type || !relativePath || !filePath || patch === undefined || deletions === undefined) return []
+    return [{ type, relativePath, filePath, patch, deletions, movePath: stringValue(file.movePath) }]
+  })
+}
+
+export function parseTodos(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    const todo = recordValue(item)
+    const status = stringValue(todo?.status)
+    const content = stringValue(todo?.content)
+    return status && content ? [{ status, content }] : []
+  })
+}
+
+export function parseQuestions(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    const question = stringValue(recordValue(item)?.question)
+    return question ? [{ question }] : []
+  })
+}
+
+export function parseQuestionAnswers(value: unknown) {
+  if (!Array.isArray(value)) return
+  return value.map((answer) =>
+    Array.isArray(answer) ? answer.filter((item): item is string => typeof item === "string") : [],
+  )
+}
+
+export function parseDiagnostics(value: unknown, filePath: string) {
+  const diagnostics = recordValue(value)?.[filePath]
+  if (!Array.isArray(diagnostics)) return []
+  return diagnostics
+    .flatMap((item) => {
+      const diagnostic = recordValue(item)
+      const start = recordValue(recordValue(diagnostic?.range)?.start)
+      const line = numberValue(start?.line)
+      const character = numberValue(start?.character)
+      const message = stringValue(diagnostic?.message)
+      if (diagnostic?.severity !== 1 || line === undefined || character === undefined || !message) return []
+      return [{ range: { start: { line, character } }, message }]
+    })
+    .slice(0, 3)
+}

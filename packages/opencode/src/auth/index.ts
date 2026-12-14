@@ -1,0 +1,137 @@
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import path from "path"
+import { Effect, Layer, Record, Result, Schema, Context } from "effect"
+import { NonNegativeInt } from "@opencode-ai/core/schema"
+import { Global } from "@opencode-ai/core/global"
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { LocalCrypto } from "@/security/local-crypto"
+import { LOCAL_CREDENTIALS_CORRUPTED_MESSAGE } from "./messages"
+
+export const OAUTH_DUMMY_KEY = "opencode-oauth-dummy-key"
+
+const file = path.join(Global.Path.data, "auth.json")
+
+const fail = (message: string) => (cause: unknown) => new AuthError({ message, cause })
+
+export class Oauth extends Schema.Class<Oauth>("OAuth")({
+  type: Schema.Literal("oauth"),
+  refresh: Schema.String,
+  access: Schema.String,
+  expires: NonNegativeInt,
+  accountId: Schema.optional(Schema.String),
+  enterpriseUrl: Schema.optional(Schema.String),
+  isRealName: Schema.optional(Schema.Boolean),
+  jwt: Schema.optional(Schema.String),
+}) {}
+
+export class Api extends Schema.Class<Api>("ApiAuth")({
+  type: Schema.Literal("api"),
+  key: Schema.String,
+  metadata: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+}) {}
+
+export class WellKnown extends Schema.Class<WellKnown>("WellKnownAuth")({
+  type: Schema.Literal("wellknown"),
+  key: Schema.String,
+  token: Schema.String,
+}) {}
+
+export const Info = Schema.Union([Oauth, Api, WellKnown]).annotate({ discriminator: "type", identifier: "Auth" })
+export type Info = Schema.Schema.Type<typeof Info>
+
+export class AuthError extends Schema.TaggedErrorClass<AuthError>()("AuthError", {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Defect),
+}) {}
+
+export interface Interface {
+  readonly get: (providerID: string) => Effect.Effect<Info | undefined, AuthError>
+  readonly all: () => Effect.Effect<Record<string, Info>, AuthError>
+  readonly set: (key: string, info: Info) => Effect.Effect<void, AuthError>
+  readonly remove: (key: string) => Effect.Effect<void, AuthError>
+}
+
+export class Service extends Context.Service<Service, Interface>()("@opencode/Auth") {}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const fsys = yield* FSUtil.Service
+    const decode = Schema.decodeUnknownOption(Info)
+
+    const all = Effect.fn("Auth.all")(function* () {
+      const decodeData = (input: Record<string, unknown>) => {
+        const data = LocalCrypto.decryptAuthData(input)
+        return Record.filterMap(data, (value) => Result.fromOption(decode(value), () => undefined))
+      }
+
+      if (process.env.DEVECO_AUTH_CONTENT) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(process.env.DEVECO_AUTH_CONTENT)
+        } catch (err) {}
+        if (parsed && typeof parsed === "object") {
+          return yield* Effect.try({
+            try: () => decodeData(parsed as Record<string, unknown>),
+            catch: fail(LOCAL_CREDENTIALS_CORRUPTED_MESSAGE),
+          })
+        }
+      }
+
+      const encrypted = (yield* fsys.readJson(file).pipe(Effect.orElseSucceed(() => ({})))) as Record<string, unknown>
+      const data = yield* Effect.try({
+        try: () => decodeData(encrypted),
+        catch: fail(LOCAL_CREDENTIALS_CORRUPTED_MESSAGE),
+      })
+      return data
+    })
+
+    const get = Effect.fn("Auth.get")(function* (providerID: string) {
+      return (yield* all())[providerID]
+    })
+
+    const set = Effect.fn("Auth.set")(function* (key: string, info: Info) {
+      const norm = key.replace(/\/+$/, "")
+      if (norm === "deveco") {
+        const { saveAuthToDisk } = yield* Effect.promise(() => import("@/plugin/deveco/storage"))
+        yield* Effect.tryPromise({ try: () => saveAuthToDisk(norm, { ...info }), catch: fail("Failed to write auth data") })
+        if (info.type === "oauth") {
+          const { resetAgreementCheck, startAgreementSync } = yield* Effect.promise(
+            () => import("@/cli/deveco-agreement-sync"),
+          )
+          resetAgreementCheck()
+          startAgreementSync()
+        }
+        return
+      }
+      const data = yield* all()
+      if (norm !== key) delete data[key]
+      delete data[norm + "/"]
+      const next = LocalCrypto.encryptAuthData({ ...data, [norm]: info })
+      yield* fsys.writeJson(file, next, 0o600).pipe(Effect.mapError(fail("Failed to write auth data")))
+    })
+
+    const remove = Effect.fn("Auth.remove")(function* (key: string) {
+      const norm = key.replace(/\/+$/, "")
+      if (norm === "deveco") {
+        const { devecoAuth } = yield* Effect.promise(() => import("@/plugin/deveco/auth"))
+        yield* Effect.tryPromise({ try: () => devecoAuth.logout(), catch: fail("Failed to sign out of HUAWEI account") })
+        return
+      }
+      const data = yield* all()
+      delete data[key]
+      delete data[norm]
+      yield* fsys
+        .writeJson(file, LocalCrypto.encryptAuthData(data), 0o600)
+        .pipe(Effect.mapError(fail("Failed to write auth data")))
+    })
+
+    return Service.of({ get, all, set, remove })
+  }),
+)
+
+export const defaultLayer = layer.pipe(Layer.provide(FSUtil.defaultLayer))
+
+export const node = LayerNode.make(layer, [FSUtil.node])
+
+export * as Auth from "."

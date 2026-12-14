@@ -1,0 +1,73 @@
+# DevEco Code for Linux ARM64
+
+基于 [openharmony-sig/deveco-code](https://gitcode.com/openharmony-sig/deveco-code)（opencode.ai / `anomalyco/opencode` 的 DevEco 分支）源码，为 **Linux ARM64 (glibc)** 构建的安装包，可在 proot Ubuntu / Termux proot-distro 等 ARM64 Linux 环境中使用。
+
+## 为什么需要这个仓库
+
+上游 `deveco-code` 的构建脚本只声明了 macOS 与 Windows 目标（`packages/opencode/script/build.ts` 的 `allTargets`），安装脚本也只允许 `darwin-*`。本仓库通过最小补丁恢复 Linux 构建支持，并用 GitHub Actions 的官方 ARM64 运行器原生编译，避免交叉编译带来的原生模块架构问题。
+
+## 构建
+
+工作流：`.github/workflows/build-linux-arm64.yml`
+
+- 运行器：`ubuntu-24.04-arm`（GitHub 官方 ARM64）
+- Bun：`1.4.2`（与 `packageManager` 一致）
+- 目标：`bun-linux-arm64`（glibc）
+
+手动触发：
+
+```bash
+gh workflow run build-linux-arm64.yml -f version=0.1.0
+```
+
+产物：
+
+- `deveco-code-<version>-linux-arm64.tar.gz`
+- `deveco-code-<version>-linux-arm64.tar.gz.sha256`
+- 同时自动创建 `v<version>` Release 并附上以上文件
+
+## 安装（proot Ubuntu ARM64）
+
+```bash
+# 1) 依赖
+apt update && apt install -y curl tar
+
+# 2) 安装（直连）
+curl -fsSL -o install-linux.sh https://raw.githubusercontent.com/kingopenr010077/deveco-linux-arm64/main/install-linux.sh
+bash install-linux.sh -v 0.1.0
+
+# 网络受限时走镜像
+DEVECO_MIRROR=https://ghproxy.imciel.com bash install-linux.sh -v 0.1.0
+
+# 3) PATH
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+
+# 4) 使用
+cd ~/your-project && deveco
+```
+
+安装布局（与上游一致）：
+
+```
+~/.local/share/deveco/versions/<version>/bin/deveco
+~/.local/share/deveco/versions/<version>/vendor/ripgrep/rg
+~/.local/bin/deveco -> .../versions/<version>/bin/deveco
+```
+
+## 相对上游的改动
+
+1. `packages/opencode/script/build.ts`
+   - `allTargets` 增加 `linux-arm64`、`linux-x64`
+   - `rgArchiveMap` 增加 Linux 的 ripgrep 归档名
+2. `packages/opencode/script/postinstall.ts`
+   - `supportedPlatforms` / `rgNpmMap` 增加 `linux-arm64`、`linux-x64`（`@vscode/ripgrep-linux-arm64`）
+3. 新增 `install-linux.sh`、`.github/workflows/build-linux-arm64.yml`
+
+其余代码与上游保持一致。
+
+## 已知限制
+
+- **权限沙箱在 Linux 上不可用**：`@bitfun-ai/sandbox` 只提供 darwin / win32 原生包。上游代码对非 macOS 是 fail-closed（懒加载时抛 `UnsupportedPlatform`），因此 Linux 上以完全访问模式运行，不影响主流程。
+- 仅发布 glibc 构建；musl（Alpine）请自行用同一工作流添加 `abi: "musl"` 目标。
+- 产物为单文件二进制（Bun 编译），内嵌 Web UI、opentui 原生库与 ripgrep，除 `vendor/ripgrep` 外无需外部依赖。

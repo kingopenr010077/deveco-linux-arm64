@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# DevEco Code Linux ARM64 安装脚本
+# 用法：
+#   ./install-linux.sh                 # 安装最新版本
+#   ./install-linux.sh -v 0.1.0        # 安装指定版本
+#   ./install-linux.sh -b ./deveco     # 从本地二进制安装
+#   DEVECO_MIRROR=https://ghproxy.imciel.com ./install-linux.sh   # 使用加速镜像
+set -euo pipefail
+
+APP=deveco
+REPO=${DEVECO_REPO:-kingopenr010077/deveco-linux-arm64}
+MIRROR=${DEVECO_MIRROR:-}
+BIN_DIR="$HOME/.local/bin"
+BIN_LINK="$BIN_DIR/$APP"
+VERSIONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/deveco/versions"
+TMPDIR_BASE="${TMPDIR:-/tmp}"
+
+MUTED='\033[0;2m'; GREEN='\033[0;32m'; RED='\033[0;31m'; NC='\033[0m'
+info() { echo -e "${MUTED}$*${NC}"; }
+ok()   { echo -e "${GREEN}$*${NC}"; }
+die()  { echo -e "${RED}错误：$*${NC}" >&2; exit 1; }
+
+usage() {
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+version=""
+local_binary=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -v|--version) version="${2#v}"; shift 2 ;;
+    -b|--binary)  local_binary="$2"; shift 2 ;;
+    -h|--help)    usage ;;
+    *) die "未知参数：$1" ;;
+  esac
+done
+
+# ── 平台检查 ────────────────────────────────────────────────
+[ "$(uname -s)" = "Linux" ] || die "此脚本仅支持 Linux"
+arch=$(uname -m)
+[ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ] || die "此安装包仅支持 ARM64（当前 $arch）"
+
+command -v curl >/dev/null 2>&1 || die "需要 curl：apt install -y curl"
+command -v tar  >/dev/null 2>&1 || die "需要 tar：apt install -y tar"
+
+mkdir -p "$VERSIONS_DIR" "$BIN_DIR"
+
+url_for() {
+  local ver="$1"
+  local file="deveco-code-${ver}-linux-arm64.tar.gz"
+  if [ -n "$MIRROR" ]; then
+    echo "${MIRROR%/}/https://github.com/${REPO}/releases/download/v${ver}/${file}"
+  else
+    echo "https://github.com/${REPO}/releases/download/v${ver}/${file}"
+  fi
+}
+
+latest_version() {
+  local api="https://api.github.com/repos/${REPO}/releases/latest"
+  local json
+  json=$(curl -fsSL "$api" 2>/dev/null) || die "无法获取最新版本，请用 -v 指定版本号"
+  echo "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -1
+}
+
+install_tree() {
+  local src="$1" ver="$2"
+  local target="$VERSIONS_DIR/$ver"
+  mkdir -p "$target"
+  rm -rf "$target/bin" "$target/vendor"
+  cp -a "$src/." "$target/"
+  chmod 755 "$target/bin/$APP"
+  ln -sfn "$target/bin/$APP" "$BIN_LINK"
+  ok "已安装 deveco ${ver} -> ${target}"
+}
+
+if [ -n "$local_binary" ]; then
+  [ -f "$local_binary" ] || die "找不到二进制：$local_binary"
+  chmod +x "$local_binary"
+  ver=$("$local_binary" --version 2>/dev/null || true)
+  [ -n "$ver" ] || die "本地二进制无法输出版本号"
+  work=$(mktemp -d "$TMPDIR_BASE/deveco_install.XXXXXX")
+  mkdir -p "$work/bin"
+  cp "$local_binary" "$work/bin/$APP"
+  # 如果同目录有 vendor 也一并带上
+  if [ -d "$(dirname "$local_binary")/../vendor" ]; then
+    cp -a "$(dirname "$local_binary")/../vendor" "$work/vendor"
+  fi
+  install_tree "$work" "$ver"
+  rm -rf "$work"
+else
+  if [ -z "$version" ]; then
+    version=$(latest_version)
+    [ -n "$version" ] || die "无法确定最新版本"
+  fi
+  url=$(url_for "$version")
+  work=$(mktemp -d "$TMPDIR_BASE/deveco_install.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  info "下载 $url"
+  curl -fL --retry 3 --retry-delay 2 -o "$work/pkg.tar.gz" "$url" || die "下载失败（可尝试 DEVECO_MIRROR=https://ghproxy.imciel.com）"
+  tar xzf "$work/pkg.tar.gz" -C "$work" || die "解压失败"
+  [ -x "$work/bin/$APP" ] || die "安装包内缺少 bin/$APP"
+  got=$("$work/bin/$APP" --version 2>/dev/null || true)
+  [ "$got" = "$version" ] || die "版本校验失败：期望 $version，实际 ${got:-无输出}"
+  install_tree "$work" "$version"
+fi
+
+# ── PATH 提示 ───────────────────────────────────────────────
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ok "deveco 已可用：$($BIN_LINK --version 2>/dev/null || echo '?')" ;;
+  *)
+    echo
+    info "请把 $BIN_DIR 加入 PATH，例如："
+    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+    ;;
+esac
+echo
+info "开始使用：cd 到你的工程目录，运行 deveco"

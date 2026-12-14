@@ -1,0 +1,102 @@
+name: Build DevEco Code (Linux ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号，例如 0.1.0"
+        required: false
+        default: "0.1.0"
+      publish_release:
+        description: "是否创建 GitHub Release 并上传安装包"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-linux-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build linux-arm64
+    # GitHub 官方 arm64 运行器（公开仓库免费）
+    runs-on: ubuntu-24.04-arm
+    env:
+      DEVECO_VERSION: ${{ inputs.version || '0.1.0' }}
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Bun 1.4.2
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: 环境自检
+        run: |
+          set -euo pipefail
+          uname -m
+          bun --version
+          node --version || true
+          echo "DEVECO_VERSION=$DEVECO_VERSION"
+
+      - name: 安装依赖
+        # --ignore-scripts：跳过 tree-sitter-powershell 的原生 gyp 编译（项目只用它的 wasm），
+        # 避免在 CI 上因缺少预编译产物而失败。
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: 修复 node-pty 助手权限
+        run: bun run --cwd packages/core fix-node-pty || true
+
+      - name: 下载内置 ripgrep（含 linux-arm64）
+        run: bun run --cwd packages/opencode script/postinstall.ts
+
+      - name: 构建 linux-arm64 二进制
+        run: |
+          cd packages/opencode
+          bun run script/build.ts --target=linux-arm64
+
+      - name: 冒烟测试
+        run: |
+          set -euo pipefail
+          BIN=packages/opencode/dist/deveco-linux-arm64/bin/deveco
+          chmod +x "$BIN"
+          file "$BIN"
+          "$BIN" --version
+          ./packages/opencode/dist/deveco-linux-arm64/vendor/ripgrep/rg --version | head -1
+
+      - name: 打包安装包
+        run: |
+          set -euo pipefail
+          DIST=packages/opencode/dist/deveco-linux-arm64
+          tar czf "deveco-code-${DEVECO_VERSION}-linux-arm64.tar.gz" -C "$DIST" .
+          sha256sum "deveco-code-${DEVECO_VERSION}-linux-arm64.tar.gz" > "deveco-code-${DEVECO_VERSION}-linux-arm64.tar.gz.sha256"
+          ls -lh deveco-code-*.tar.gz*
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: deveco-code-linux-arm64
+          path: |
+            deveco-code-*.tar.gz
+            deveco-code-*.tar.gz.sha256
+          retention-days: 30
+
+      - name: 创建 Release 并上传安装包
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v${DEVECO_VERSION}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "DevEco Code ${DEVECO_VERSION} (Linux ARM64)" \
+              --notes "基于 openharmony-sig/deveco-code 源码构建的 Linux ARM64 (glibc) 安装包。适用于 proot Ubuntu / Termux proot-distro 等 ARM64 Linux 环境。" \
+              --latest
+          gh release upload "$TAG" deveco-code-*.tar.gz deveco-code-*.tar.gz.sha256 --clobber

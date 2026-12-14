@@ -1,0 +1,273 @@
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
+import {
+  batch,
+  createContext,
+  createEffect,
+  createSignal,
+  onCleanup,
+  Show,
+  useContext,
+  type JSX,
+  type ParentProps,
+} from "solid-js"
+import { useTheme } from "../context/theme"
+import { MouseButton, Renderable, RGBA } from "@opentui/core"
+import { createStore } from "solid-js/store"
+import { useToast } from "./toast"
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { useBindings, useOpencodeModeStack } from "../keymap"
+import { useClipboard } from "../context/clipboard"
+import { useI18n } from "../i18n"
+import * as Selection from "../util/selection"
+
+export function Dialog(
+  props: ParentProps<{
+    size?: "narrow" | "medium" | "large" | "xlarge"
+    align?: "top" | "center"
+    onClose: () => void
+  }>,
+) {
+  const dimensions = useTerminalDimensions()
+  const { theme } = useTheme()
+  const renderer = useRenderer()
+  const centered = () => props.align === "center"
+
+  let dismiss = false
+  const width = () => {
+    if (props.size === "xlarge") return 116
+    if (props.size === "large") return 88
+    // Slightly narrower than medium so a one-paragraph notice is not a wide, flat strip, but wide
+    // enough that latin sentences wrap without leaving half-empty lines.
+    if (props.size === "narrow") return 52
+    return 60
+  }
+
+  return (
+    <box
+      onMouseDown={() => {
+        dismiss = !!renderer.getSelection()
+      }}
+      onMouseUp={() => {
+        if (dismiss) {
+          dismiss = false
+          return
+        }
+        props.onClose?.()
+      }}
+      width={dimensions().width}
+      height={dimensions().height}
+      alignItems="center"
+      justifyContent={centered() ? "center" : "flex-start"}
+      position="absolute"
+      zIndex={3000}
+      paddingTop={centered() ? 0 : dimensions().height / 4}
+      left={0}
+      top={0}
+      backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
+    >
+      <box
+        onMouseUp={(e: { stopPropagation(): void }) => {
+          dismiss = false
+          e.stopPropagation()
+        }}
+        width={width()}
+        maxWidth={dimensions().width - 2}
+        backgroundColor={theme.backgroundPanel}
+        paddingTop={1}
+      >
+        {props.children}
+      </box>
+    </box>
+  )
+}
+
+function init() {
+  const [automaticBlockers, setAutomaticBlockers] = createSignal(0)
+  const [store, setStore] = createStore({
+    stack: [] as {
+      element: JSX.Element
+      onClose?: () => void
+    }[],
+    size: "medium" as "narrow" | "medium" | "large" | "xlarge",
+    align: "top" as "top" | "center",
+  })
+
+  const renderer = useRenderer()
+  const modeStack = useOpencodeModeStack()
+  const { t } = useI18n()
+
+  createEffect(() => {
+    if (store.stack.length === 0) return
+    const popMode = modeStack.push("modal")
+    onCleanup(popMode)
+  })
+
+  let focus: Renderable | null
+  function refocus() {
+    setTimeout(() => {
+      if (!focus) return
+      if (focus.isDestroyed) return
+      function find(item: Renderable) {
+        for (const child of item.getChildren()) {
+          if (child === focus) return true
+          if (find(child)) return true
+        }
+        return false
+      }
+      const found = find(renderer.root)
+      if (!found) return
+      focus.focus()
+    }, 1)
+  }
+
+  useBindings(() => ({
+    enabled: store.stack.length > 0 && !renderer.getSelection()?.getSelectedText(),
+    bindings: [
+      {
+        key: "escape",
+        desc: t("dialog.close_dialog"),
+        group: t("category.dialog"),
+        cmd: () => {
+          if (renderer.getSelection()) {
+            renderer.clearSelection()
+          }
+          const current = store.stack.at(-1)
+          current?.onClose?.()
+          setStore("stack", store.stack.slice(0, -1))
+          refocus()
+        },
+      },
+      {
+        key: "ctrl+c",
+        desc: t("dialog.close_dialog"),
+        group: t("category.dialog"),
+        cmd: () => {
+          if (renderer.getSelection()) {
+            renderer.clearSelection()
+          }
+          const current = store.stack.at(-1)
+          current?.onClose?.()
+          setStore("stack", store.stack.slice(0, -1))
+          refocus()
+        },
+      },
+    ],
+  }))
+
+  return {
+    get canOpenAutomatic() {
+      return store.stack.length === 0 && automaticBlockers() === 0
+    },
+    /** Inline onboarding can defer automatic dialogs without opening a dialog of its own. */
+    blockAutomatic() {
+      let active = true
+      setAutomaticBlockers((count) => count + 1)
+      return () => {
+        if (!active) return
+        active = false
+        setAutomaticBlockers((count) => count - 1)
+      }
+    },
+    clear() {
+      for (const item of store.stack) {
+        if (item.onClose) item.onClose()
+      }
+      batch(() => {
+        setStore("size", "medium")
+        setStore("align", "top")
+        setStore("stack", [])
+      })
+      refocus()
+    },
+    replace(input: any, onClose?: () => void) {
+      if (store.stack.length === 0) {
+        focus = renderer.currentFocusedRenderable
+        focus?.blur()
+      }
+      for (const item of store.stack) {
+        if (item.onClose) item.onClose()
+      }
+      setStore("size", "medium")
+      setStore("align", "top")
+      setStore("stack", [
+        {
+          element: input,
+          onClose,
+        },
+      ])
+    },
+    get stack() {
+      return store.stack
+    },
+    get size() {
+      return store.size
+    },
+    setSize(size: "narrow" | "medium" | "large" | "xlarge") {
+      setStore("size", size)
+    },
+    get align() {
+      return store.align
+    },
+    setAlign(align: "top" | "center") {
+      setStore("align", align)
+    },
+  }
+}
+
+export type DialogContext = ReturnType<typeof init>
+
+const ctx = createContext<DialogContext>()
+
+export function DialogProvider(props: ParentProps) {
+  const value = init()
+  const renderer = useRenderer()
+  const toast = useToast()
+  const clipboard = useClipboard()
+  const { t } = useI18n()
+
+  function copySelection() {
+    const text = renderer.getSelection()?.getSelectedText()
+    if (!text || !clipboard.write) return false
+    void clipboard.write(text).then(
+      () => toast.show({ message: t("toast.copied_to_clipboard"), variant: "info" }),
+      (error) => toast.error(error),
+    )
+    renderer.clearSelection()
+    return true
+  }
+
+  return (
+    <ctx.Provider value={value}>
+      {props.children}
+      <box
+        position="absolute"
+        zIndex={3000}
+        onMouseDown={(evt: { button: number; preventDefault(): void; stopPropagation(): void }) => {
+          if (!Flag.DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) return
+          if (evt.button !== MouseButton.RIGHT) return
+
+          if (!copySelection()) return
+          evt.preventDefault()
+          evt.stopPropagation()
+        }}
+        onMouseUp={
+          !Flag.DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT ? () => Selection.copy(renderer, toast, clipboard) : undefined
+        }
+      >
+        <Show when={value.stack.length}>
+          <Dialog onClose={() => value.clear()} size={value.size} align={value.align}>
+            {value.stack.at(-1)!.element}
+          </Dialog>
+        </Show>
+      </box>
+    </ctx.Provider>
+  )
+}
+
+export function useDialog() {
+  const value = useContext(ctx)
+  if (!value) {
+    throw new Error("useDialog must be used within a DialogProvider")
+  }
+  return value
+}

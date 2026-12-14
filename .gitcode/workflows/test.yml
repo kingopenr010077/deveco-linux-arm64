@@ -1,0 +1,143 @@
+name: Test
+
+on:
+  pull_request:
+    types:
+      - open
+      - reopen
+      - update
+    branches: ["**"]
+    paths-ignore:
+      - "integrations/intellij-plugin/**"
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "integrations/intellij-plugin/**"
+  workflow_dispatch:
+
+permissions:
+  repository: read
+  pr: read
+
+stages:
+  check:
+    name: 代码检查
+    jobs:
+      test:
+        name: unit-test
+        runs-on: [self-hosted, deveco_swr]
+        steps:
+          - name: 检出代码
+            uses: checkout
+            with:
+              fetch-depth: 0
+              ref: ${{ atomgit.sha }}
+          - name: 设置 Node.js
+            uses: setup-node
+            with:
+              node-version: 22
+          - name: 安装 Bun
+            run: NPM_CONFIG_REGISTRY=https://mirrors.huaweicloud.com/repository/npm/ npm install -g bun@1.4.2
+          - name: 安装单测专用 Bun 1.4.4
+            # bun 1.4.2 跑 deveco 包单测时稳定 segfault（JSCTaskScheduler 空指针，bun.report 建议升级 1.4.4），
+            # 但 1.4.3+ 有 solid-js JSX 回归（jsxDEV not found），ui 等包只能用 1.4.2 跑测试，
+            # 因此把 1.4.4 装到独立前缀，仅 deveco 包的测试使用
+            run: NPM_CONFIG_REGISTRY=https://mirrors.huaweicloud.com/repository/npm/ npm install --prefix /opt/bun-test bun@1.4.4
+          - name: 配置 apt 镜像
+            run: |
+              SUDO=(); if [ "$(id -u)" -ne 0 ]; then SUDO=(sudo); fi
+              for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+                [ -f "$f" ] || continue
+                "${SUDO[@]}" sed -i -E \
+                  's#https?://(archive|security)\.ubuntu\.com/ubuntu#https://mirrors.huaweicloud.com/ubuntu#g' "$f"
+              done
+              "${SUDO[@]}" apt-get update -qq
+          - name: 安装 ripgrep
+            run: |
+              if command -v rg >/dev/null; then exit 0; fi
+              (sudo apt-get install -y -qq ripgrep) || (apt-get install -y -qq ripgrep)
+              rg --version | head -1
+          - name: 升级 git
+            # snapshot 依赖 rev-parse --path-format，镜像自带的 2.25 不支持
+            run: |
+              if git --version | awk '{print $3}' | awk -F. '{exit !(($1>2)||($1==2&&$2+0>=31))}'; then
+                echo "git $(git --version) 已满足 >= 2.31"
+                exit 0
+              fi
+              echo "当前 $(git --version)，开始升级"
+              SUDO=(); if [ "$(id -u)" -ne 0 ]; then SUDO=(sudo); fi
+              "${SUDO[@]}" apt-get update -qq
+              "${SUDO[@]}" apt-get install -y -qq software-properties-common
+              if ! "${SUDO[@]}" add-apt-repository -y ppa:git-core/ppa; then
+                curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xA1715D88E1DF1F24" \
+                  | "${SUDO[@]}" apt-key add -
+                "${SUDO[@]}" rm -f /etc/apt/sources.list.d/git-core*.list
+                echo "deb https://ppa.launchpadcontent.net/git-core/ppa/ubuntu focal main" \
+                  | "${SUDO[@]}" tee /etc/apt/sources.list.d/git-core-ppa.list > /dev/null
+              fi
+              "${SUDO[@]}" apt-get update -qq
+              "${SUDO[@]}" apt-get install -y -qq git
+              git --version
+              git rev-parse --path-format=absolute --git-path info/exclude > /dev/null
+          - name: 缓存 bun 依赖
+            uses: cache
+            with:
+              path: ~/.bun/install/cache
+              key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+              restore-keys: |
+                bun-${{ runner.os }}-
+          - name: 安装许可证校验工具
+            run: |
+              if command -v python3 >/dev/null; then exit 0; fi
+              (sudo apt-get install -y -qq python3) || (apt-get install -y -qq python3)
+          - name: 准备构建环境
+            run: NODEJS_ORG_MIRROR=https://mirrors.huaweicloud.com/nodejs NPM_CONFIG_REGISTRY=https://mirrors.huaweicloud.com/repository/npm/ bun install --frozen-lockfile
+          - name: 修复 bin 可执行权限
+            # 镜像缓存的 bin 缺 +x，bun 会把它当成 missing script
+            run: find . -path '*/node_modules/.bin/*' -type l -exec chmod +x {} +
+          - name: 运行单元测试
+            # 限制包级并发，避免多个测试包同时运行造成内存和进程压力
+            # 分两阶段：deveco 之外的包用全局 bun 1.4.2（1.4.3+ 的 solid-js JSX 回归会打挂 ui），
+            # deveco 包用 /opt/bun-test 下的 1.4.4（1.4.2 跑它会 segfault）；
+            # deveco 阶段降到 citest 用户执行，否则 root 绕过 chmod 检查导致 EACCES/EPERM 断言失败
+            # （HOME 一并切走，避免 turbo/bun 写 /root）
+            # deveco 的 test 脚本内部按文件分片并行（DEVECO_TEST_SHARDS，默认 4），
+            # 单进程 bun test 是串行跑文件的，分片可大幅缩短总时长
+            run: |
+              set -e
+              if ! python3 -c 'import sys; sys.exit(not ((3, 6) <= sys.version_info < (4,)))'; then
+                echo "IntelliJ ZIP license checks require Python 3.6 or later." >&2
+                exit 1
+              fi
+              TEST_ARGS=(turbo test --concurrency=4 --output-logs=errors-only --log-order=grouped --log-prefix=task)
+              BUN144=/opt/bun-test/node_modules/.bin
+              bun "${TEST_ARGS[@]}" --filter='!deveco'
+              if [ "$(id -u)" -ne 0 ]; then
+                PATH="$BUN144:$PATH" bun "${TEST_ARGS[@]}" --filter=deveco
+                exit $?
+              fi
+              # 阶段一以 root 建出的 /tmp/deveco（Global.Path.tmp）会让 citest 在阶段二 EACCES，先清掉
+              rm -rf /tmp/deveco
+              id -u citest >/dev/null 2>&1 || useradd -m -s /bin/bash citest
+              chown -R citest:citest .
+              runuser -u citest --preserve-environment -- env HOME=/home/citest PATH="$BUN144:$PATH" bun "${TEST_ARGS[@]}" --filter=deveco
+            env:
+              OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "true"
+              DEVECO_DISABLE_MODELS_FETCH: "true"
+              DEVECO_DISABLE_ANALYTICS: "true"
+              # 少数重型 live 用例（httpapi-sdk 起真实 server + git init）在这台
+              # self-hosted runner 上本身就要跑 ~77s，与并发数基本无关（4 路实测仍 77.6s）。
+              # 旧 30s/60s timeout 会误杀它们；而默认 4 shard×4=16 路又会把 CPU 打满、
+              # 使用例饥饿到 280s+。折中：2 shard × max-concurrency 4 = 8 路并发（wall ~30min），
+              # 配合 test-parallel.ts 把 --timeout 提到 180s 覆盖这些重型用例。本地默认仍 4 shard。
+              DEVECO_TEST_SHARDS: "2"
+          - name: 步骤摘要
+            if: always()
+            run: |
+              echo "## Unit Tests" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 项目 | 值 |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "|------|------|" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 分支 | \`$ATOMGIT_REF_NAME\` |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 触发 | \`$ATOMGIT_EVENT_NAME\` |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 时限 | 20 分钟 |" >> "$ATOMGIT_STEP_SUMMARY"

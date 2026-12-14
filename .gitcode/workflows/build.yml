@@ -1,0 +1,102 @@
+name: Build
+
+on:
+  pull_request:
+    types:
+      - open
+      - reopen
+      - update
+    branches: ["**"]
+    paths-ignore:
+      - "integrations/intellij-plugin/**"
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "integrations/intellij-plugin/**"
+  workflow_dispatch:
+
+permissions:
+  repository: read
+  pr: read
+
+stages:
+  build:
+    name: 构建
+    jobs:
+      build:
+        name: build-cli
+        runs-on: [self-hosted, deveco_swr]
+        steps:
+          - name: 检出代码
+            uses: checkout
+            with:
+              fetch-depth: 0
+              ref: ${{ atomgit.sha }}
+          - name: 设置 Node.js
+            uses: setup-node
+            with:
+              node-version: 22
+          - name: 安装 Bun
+            run: NPM_CONFIG_REGISTRY=https://mirrors.huaweicloud.com/repository/npm/ npm install -g bun@1.4.2
+          - name: 缓存 bun 依赖
+            uses: cache
+            with:
+              path: ~/.bun/install/cache
+              key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+              restore-keys: |
+                bun-${{ runner.os }}-
+          - name: 准备构建环境
+            run: NODEJS_ORG_MIRROR=https://mirrors.huaweicloud.com/nodejs NPM_CONFIG_REGISTRY=https://mirrors.huaweicloud.com/repository/npm/ bun install --frozen-lockfile
+          - name: 修复 bin 可执行权限
+            # 镜像缓存的 bin 缺 +x，bun 会把它当成 missing script
+            run: find . -path '*/node_modules/.bin/*' -type l -exec chmod +x {} +
+          - name: 预置 Bun 交叉编译运行时
+            # bun 交叉编译默认从 GitHub Releases 下载目标运行时，runner 上慢速且会
+            # ConnectionClosed；改从 npmmirror 预下载放入 bun 安装缓存，命中即跳过下载。
+            # runner 出口带宽仅 ~13KB/s，25MB 需 ~35min，且 curl 内置 --retry 超时会
+            # 丢弃已下载字节；用外层循环每轮独立 curl -C - 断点续传累积进度。
+            # 成功一次后由缓存步骤保存，后续跑直接恢复。
+            run: |
+              cache="$HOME/.bun/install/cache/bun-darwin-aarch64-v1.4.2"
+              if [ ! -x "$cache" ]; then
+                zip=/tmp/bun-darwin-aarch64.zip
+                url=https://registry.npmmirror.com/-/binary/bun/bun-v1.4.2/bun-darwin-aarch64.zip
+                ok=0
+                for i in $(seq 1 30); do
+                  if curl -fsSL -C - --connect-timeout 20 --max-time 900 -o "$zip" "$url"; then ok=1; break; fi
+                  echo "attempt $i incomplete ($(stat -c%s "$zip" 2>/dev/null || echo 0) bytes), resuming..."
+                  sleep 3
+                done
+                [ "$ok" = 1 ] || { echo "failed to download $url"; exit 1; }
+                unzip -o "$zip" -d /tmp/bun-darwin-aarch64
+                mkdir -p "$(dirname "$cache")"
+                install -m 755 /tmp/bun-darwin-aarch64/bun-darwin-aarch64/bun "$cache"
+              fi
+          - name: 构建 CLI 二进制
+            id: build
+            # 只编 darwin-arm64 做编译闸门；registry 镜像避免 build.ts 内部安装走 npmjs
+            env:
+              NPM_CONFIG_REGISTRY: https://mirrors.huaweicloud.com/repository/npm/
+              NODEJS_ORG_MIRROR: https://mirrors.huaweicloud.com/nodejs
+            run: cd packages/opencode && bun run script/build.ts --target=darwin-arm64
+          - name: 步骤摘要
+            if: always()
+            env:
+              # MR 构建时 ATOMGIT_REF_NAME 是 merge ref（如 830/merge），改用 PR 源分支
+              SUMMARY_BRANCH: ${{ atomgit.head_ref || atomgit.ref_name }}
+              BUILD_RESULT: ${{ steps.build.conclusion }}
+            run: |
+              echo "## Build" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 项目 | 状态 |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "|------|------|" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 分支 | \`$SUMMARY_BRANCH\` |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 触发 | \`$ATOMGIT_EVENT_NAME\` |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "| 构建 | \`$BUILD_RESULT\` |" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "### 构建目标" >> "$ATOMGIT_STEP_SUMMARY"
+              echo "" >> "$ATOMGIT_STEP_SUMMARY"
+              for dir in packages/opencode/dist/deveco-*/; do
+                [ -d "$dir" ] || continue
+                echo "- \`$(basename "$dir")\`" >> "$ATOMGIT_STEP_SUMMARY"
+              done

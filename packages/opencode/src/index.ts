@@ -1,0 +1,168 @@
+import yargs from "yargs"
+import { hideBin } from "yargs/helpers"
+import { RunCommand } from "./cli/cmd/run"
+import { GenerateCommand } from "./cli/cmd/generate"
+import { ConsoleCommand } from "./cli/cmd/account"
+import { ProvidersCommand } from "./cli/cmd/providers"
+import { AgentCommand } from "./cli/cmd/agent"
+import { UpgradeCommand } from "./cli/cmd/upgrade"
+import { UninstallCommand } from "./cli/cmd/uninstall"
+import { ModelsCommand } from "./cli/cmd/models"
+import { UI } from "./cli/ui"
+import { formatCliHelpBannerLogoBlock } from "@opencode-ai/tui/component/banner-logo"
+import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { FormatError } from "./cli/error"
+import { ServeCommand } from "./cli/cmd/serve"
+import { WebCommand } from "./cli/cmd/web"
+import { DebugCommand } from "./cli/cmd/debug"
+import { StatsCommand } from "./cli/cmd/stats"
+import { McpCommand } from "./cli/cmd/mcp"
+import { GithubCommand } from "./cli/cmd/github"
+import { ExportCommand } from "./cli/cmd/export"
+import { ImportCommand } from "./cli/cmd/import"
+import { AttachCommand } from "./cli/cmd/attach"
+import { TuiThreadCommand } from "./cli/cmd/tui"
+import { AcpCommand } from "./cli/cmd/acp"
+import { EOL } from "os"
+import { PrCommand } from "./cli/cmd/pr"
+import { SessionCommand } from "./cli/cmd/session"
+import { DbCommand } from "./cli/cmd/db"
+import { errorMessage } from "./util/error"
+import { PluginCommand } from "./cli/cmd/plug"
+import { Heap } from "./cli/heap"
+import { InstanceRuntime } from "./project/instance-runtime"
+import { checkOnStartup as crashCheckOnStartup, cleanupOnExit as crashCleanupOnExit } from "./cli/crash-detect"
+
+const args = hideBin(process.argv)
+
+// HDC guard shim re-entry (SR1): the `hdc` shim script in
+// Global.Path.bin execs `deveco __hdc-shim -- <argv>`, which
+// routes the call through the in-process guard over IPC.
+if (args[0] === "__hdc-shim") {
+  const hdcArgs = args[1] === "--" ? args.slice(2) : args.slice(1)
+  const { runHdcShim } = await import("./hdc/shim")
+  process.exit(await runHdcShim(hdcArgs))
+}
+
+function show(out: string) {
+  const text = out.trimStart()
+  if (!text.startsWith("deveco ")) {
+    const cols = process.stderr.columns ?? process.stdout.columns
+    process.stderr.write(formatCliHelpBannerLogoBlock(cols) + EOL + EOL)
+    process.stderr.write(text)
+    return
+  }
+  process.stderr.write(out)
+}
+
+const cli = yargs(args)
+  .parserConfiguration({ "populate--": true })
+  .scriptName("deveco")
+  .wrap(100)
+  .help("help", "show help")
+  .alias("help", "h")
+  .version("version", "show version number", InstallationVersion)
+  .alias("version", "v")
+  .option("print-logs", {
+    describe: "print logs to stderr",
+    type: "boolean",
+  })
+  .option("log-level", {
+    describe: "log level",
+    type: "string",
+    choices: ["DEBUG", "INFO", "WARN", "ERROR"],
+  })
+  .option("pure", {
+    describe: "run without external plugins",
+    type: "boolean",
+  })
+  .middleware(async (opts) => {
+    if (opts.printLogs) process.env.DEVECO_PRINT_LOGS = "1"
+    if (opts.logLevel) process.env.DEVECO_LOG_LEVEL = opts.logLevel
+    if (opts.pure) {
+      process.env.DEVECO_PURE = "1"
+    }
+
+    crashCheckOnStartup()
+    Heap.start()
+
+    process.env.AGENT = "1"
+    process.env.DEVECO = "1"
+    process.env.DEVECO_PID = String(process.pid)
+  })
+  .usage("")
+  .completion("completion", "generate shell completion script")
+  .command(AcpCommand)
+  .command(McpCommand)
+  .command(TuiThreadCommand)
+  .command(AttachCommand)
+  .command(RunCommand)
+  .command(GenerateCommand)
+  .command(DebugCommand)
+  .command(ConsoleCommand)
+  .command(ProvidersCommand)
+  .command(AgentCommand)
+  .command(UpgradeCommand)
+  .command(UninstallCommand)
+  .command(ServeCommand)
+  .command(WebCommand)
+  .command(ModelsCommand)
+  .command(StatsCommand)
+  .command(ExportCommand)
+  .command(ImportCommand)
+  .command(GithubCommand)
+  .command(PrCommand)
+  .command(SessionCommand)
+  .command(PluginCommand)
+  .command(DbCommand)
+  .fail((msg, err) => {
+    if (
+      msg?.startsWith("Unknown argument") ||
+      msg?.startsWith("Not enough non-option arguments") ||
+      msg?.startsWith("Invalid values:")
+    ) {
+      if (err) throw err
+      cli.showHelp(show)
+    }
+    if (err) throw err
+    process.exit(1)
+  })
+  .strict()
+
+try {
+  if (args.includes("-h") || args.includes("--help")) {
+    await cli.parse(args, (err: Error | undefined, _argv: unknown, out: string) => {
+      if (err) throw err
+      if (!out) return
+      show(out)
+    })
+  } else {
+    await cli.parse()
+  }
+} catch (e) {
+  const formatted = FormatError(e)
+  if (formatted) UI.error(formatted)
+  if (formatted === undefined) {
+    UI.error("Unexpected error" + EOL)
+    process.stderr.write(errorMessage(e) + EOL)
+  }
+  process.exitCode = 1
+} finally {
+  // Flush every instance-scoped plugin finalizer before the forced exit. Fire-and-forget
+  // analytics events may still hold the shared storage lock even after one command returned.
+  await Promise.race([
+    InstanceRuntime.disposeAllInstances().catch(() => undefined),
+    // Disposal must not disarm the forced exit when a plugin never settles. The unref'd
+    // timer also cannot keep the process alive after an otherwise clean cleanup.
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 5_000)
+      timer.unref?.()
+    }),
+  ])
+  // Some subprocesses don't react properly to SIGTERM and similar signals.
+  // Most notably, some docker-container-based MCP servers don't handle such signals unless
+  // run using `docker run --init`.
+  // Explicitly exit to avoid any hanging subprocesses.
+  crashCleanupOnExit()
+  process.exit()
+}

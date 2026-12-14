@@ -1,0 +1,634 @@
+import { createStore } from "solid-js/store"
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
+import type { TextareaRenderable } from "@opentui/core"
+import { TextAttributes } from "@opentui/core"
+import { selectedForeground, tint, useTheme, createSyntaxStyleMemo } from "../../context/theme"
+import { generateSyntax } from "../../theme"
+import type { QuestionAnswer, QuestionRequest } from "@opencode-ai/sdk/v2"
+import { useSDK } from "../../context/sdk"
+import { SplitBorder } from "../../ui/border"
+import { useDialog } from "../../ui/dialog"
+import { useToast } from "../../ui/toast"
+import { useClipboard } from "../../context/clipboard"
+import { Selection } from "../../util/selection"
+import { useTuiConfig } from "../../config"
+import { useBindings, useOpencodeModeStack } from "../../keymap"
+import { useI18n } from "../../i18n"
+
+const QUESTION_MODE = "question"
+
+function QuestionDetails(props: { content: string }) {
+  const dialog = useDialog()
+  const renderer = useRenderer()
+  const toast = useToast()
+  const clipboard = useClipboard()
+  const { theme } = useTheme()
+  // The expiry card shows each file path in a code span so the markdown lexer cannot
+  // pair its flanking underscores as emphasis, but raw spans carry the syntax theme's
+  // code color — clashing with the strikethrough-muted frontmatter rows around them.
+  // This dialog is the only surface rendering those cards and owns its markdown
+  // instance, so remap code spans here to the same muted gray; code everywhere else
+  // (chat included) keeps the theme's code color.
+  const detailsSyntax = createSyntaxStyleMemo(() => generateSyntax(theme, { "markup.raw": { foreground: theme.textMuted } }))
+  const { t } = useI18n()
+  const dimensions = useTerminalDimensions()
+  // Split on the section sentinel so each pending memory renders as its own framed block —
+  // a full border makes file boundaries obvious where a single rule line read as splitting
+  // one file. Without the sentinel (a single section) this is a one-element list.
+  const sections = createMemo(() =>
+    props.content
+      .split("<!--memory-section-->")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
+  // Each markdown block needs a row plus a gap; wrapped text still overflows into the
+  // scrollbar, so this only has to avoid a mostly-empty panel. Add overhead per framed
+  // section (top/bottom border + padding) so multi-file content isn't scrolled out.
+  const height = createMemo(() => {
+    const lines = props.content.split("\n").filter((line) => line.trim().length > 0).length
+    const framed = sections().length * 5
+    return Math.max(6, Math.min(lines * 2 + 2 + framed, Math.floor(dimensions().height * 0.85)))
+  })
+
+  return (
+    <box paddingLeft={2} paddingRight={2} gap={1}>
+      <box flexDirection="row" justifyContent="space-between">
+        <text attributes={TextAttributes.BOLD} fg={theme.text}>
+          {t("question.details_title")}
+        </text>
+        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+          {t("dialog.esc")}
+        </text>
+      </box>
+      <scrollbox
+        height={height()}
+        // The shared Dialog panel stops mouse-up propagation to prevent click-outside-close,
+        // which also blocks the provider-level copy-on-select. Copy here, on the content box,
+        // before the event bubbles up and is cut.
+        onMouseUp={() => Selection.copy(renderer, toast, clipboard)}
+      >
+        <box paddingLeft={1} paddingRight={1} gap={1}>
+          <For each={sections()}>
+            {(section) => (
+              <box
+                border={["top", "bottom", "left", "right"]}
+                borderColor={theme.border}
+                flexDirection="column"
+                padding={1}
+              >
+                <markdown
+                  syntaxStyle={detailsSyntax()}
+                  internalBlockMode="top-level"
+                  content={section}
+                  tableOptions={{ style: "grid" }}
+                  fg={theme.markdownText}
+                  bg={theme.backgroundPanel}
+                />
+              </box>
+            )}
+          </For>
+        </box>
+      </scrollbox>
+      <box paddingBottom={1} />
+    </box>
+  )
+}
+
+export function QuestionPrompt(props: { request: QuestionRequest; directory?: string }) {
+  const { t } = useI18n()
+  const sdk = useSDK()
+  const { theme } = useTheme()
+  const renderer = useRenderer()
+  const tuiConfig = useTuiConfig()
+  const modeStack = useOpencodeModeStack()
+  const dialog = useDialog()
+
+  const questions = createMemo(() => props.request.questions)
+  const single = createMemo(() => questions().length === 1 && questions()[0]?.multiple !== true)
+  const tabs = createMemo(() => (single() ? 1 : questions().length + 1)) // questions + confirm tab (no confirm for single select)
+  const [tabHover, setTabHover] = createSignal<number | "confirm" | null>(null)
+  const [store, setStore] = createStore({
+    tab: 0,
+    answers: [] as QuestionAnswer[],
+    custom: [] as string[],
+    selected: 0,
+    editing: false,
+  })
+
+  let textarea: TextareaRenderable | undefined
+
+  const question = createMemo(() => questions()[store.tab])
+  const confirm = createMemo(() => !single() && store.tab === questions().length)
+  const options = createMemo(() => question()?.options ?? [])
+  const custom = createMemo(() => question()?.custom !== false)
+  const other = createMemo(() => custom() && store.selected === options().length)
+  const input = createMemo(() => store.custom[store.tab] ?? "")
+  const multi = createMemo(() => question()?.multiple === true)
+  const customPicked = createMemo(() => {
+    const value = input()
+    if (!value) return false
+    return store.answers[store.tab]?.includes(value) ?? false
+  })
+
+  const details = createMemo(() => question()?.details)
+  // Label for the footer hint: the configured stroke text, so a rebind in tui.keybinds stays
+  // honest. A multi-binding config shows only the first; the keymap still handles them all.
+  const detailsKey = createMemo(() => {
+    const key = tuiConfig.keybinds.get("question.details")[0]?.key
+    return typeof key === "string" ? key : ""
+  })
+
+  // The modal pushes its own keymap mode, so the popup's escape (reject) stays
+  // inert while the details are open and esc closes only the dialog.
+  function openDetails() {
+    const content = details()
+    if (!content) return
+    dialog.replace(() => <QuestionDetails content={content} />)
+    dialog.setSize("xlarge")
+    dialog.setAlign("center")
+  }
+
+  function submit() {
+    const answers = questions().map((_, i) => store.answers[i] ?? [])
+    void sdk.client.question.reply({
+      requestID: props.request.id,
+      directory: props.directory,
+      answers,
+    })
+  }
+
+  function reject() {
+    void sdk.client.question.reject({
+      requestID: props.request.id,
+      directory: props.directory,
+    })
+  }
+
+  function pick(answer: string, custom: boolean = false) {
+    const answers = [...store.answers]
+    answers[store.tab] = [answer]
+    setStore("answers", answers)
+    if (custom) {
+      const inputs = [...store.custom]
+      inputs[store.tab] = answer
+      setStore("custom", inputs)
+    }
+    if (single()) {
+      void sdk.client.question.reply({
+        requestID: props.request.id,
+        directory: props.directory,
+        answers: [[answer]],
+      })
+      return
+    }
+    setStore("tab", store.tab + 1)
+    setStore("selected", 0)
+  }
+
+  function toggle(answer: string) {
+    const existing = store.answers[store.tab] ?? []
+    const next = [...existing]
+    const index = next.indexOf(answer)
+    if (index === -1) next.push(answer)
+    if (index !== -1) next.splice(index, 1)
+    const answers = [...store.answers]
+    answers[store.tab] = next
+    setStore("answers", answers)
+  }
+
+  function moveTo(index: number) {
+    setStore("selected", index)
+  }
+
+  function selectTab(index: number) {
+    setStore("tab", index)
+    setStore("selected", 0)
+  }
+
+  function selectOption() {
+    if (other()) {
+      if (!multi()) {
+        setStore("editing", true)
+        return
+      }
+      const value = input()
+      if (value && customPicked()) {
+        toggle(value)
+        return
+      }
+      setStore("editing", true)
+      return
+    }
+    const opt = options()[store.selected]
+    if (!opt) return
+    if (multi()) {
+      toggle(opt.label)
+      return
+    }
+    pick(opt.label)
+  }
+
+  onMount(() => {
+    const popMode = modeStack.push(QUESTION_MODE)
+    onCleanup(popMode)
+  })
+
+  useBindings(() => ({
+    mode: QUESTION_MODE,
+    enabled: store.editing && !confirm(),
+    commands: [
+      {
+        name: "prompt.clear",
+        title: t("command.clear_answer_edit"),
+        category: t("category.question"),
+        run() {
+          const text = textarea?.plainText ?? ""
+          if (!text) {
+            setStore("editing", false)
+            return
+          }
+          textarea?.setText("")
+        },
+      },
+    ],
+    bindings: [
+      {
+        key: "escape",
+        desc: t("question.cancel_edit"),
+        group: t("category.question"),
+        cmd: () => {
+          setStore("editing", false)
+        },
+      },
+      ...tuiConfig.keybinds.get("prompt.clear"),
+      {
+        key: "return",
+        desc: t("question.submit_edit"),
+        group: t("category.question"),
+        cmd: () => {
+          const text = textarea?.plainText?.trim() ?? ""
+          const prev = store.custom[store.tab]
+
+          if (!text) {
+            if (prev) {
+              const inputs = [...store.custom]
+              inputs[store.tab] = ""
+              setStore("custom", inputs)
+
+              const answers = [...store.answers]
+              answers[store.tab] = (answers[store.tab] ?? []).filter((x) => x !== prev)
+              setStore("answers", answers)
+            }
+            setStore("editing", false)
+            return
+          }
+
+          if (multi()) {
+            const inputs = [...store.custom]
+            inputs[store.tab] = text
+            setStore("custom", inputs)
+
+            const existing = store.answers[store.tab] ?? []
+            const next = [...existing]
+            if (prev) {
+              const index = next.indexOf(prev)
+              if (index !== -1) next.splice(index, 1)
+            }
+            if (!next.includes(text)) next.push(text)
+            const answers = [...store.answers]
+            answers[store.tab] = next
+            setStore("answers", answers)
+            setStore("editing", false)
+            return
+          }
+
+          pick(text, true)
+          setStore("editing", false)
+        },
+      },
+    ],
+  }))
+
+  useBindings(() => {
+    const opts = options()
+    const total = opts.length + (custom() ? 1 : 0)
+    const max = Math.min(total, 9)
+
+    return {
+      mode: QUESTION_MODE,
+      enabled: !store.editing,
+      commands: [
+        {
+          name: "app.exit",
+          title: t("question.reject"),
+          category: t("category.question"),
+          run() {
+            reject()
+          },
+        },
+        ...(details()
+          ? [
+              {
+                name: "question.details",
+                title: t("question.view_details"),
+                category: t("category.question"),
+                run: openDetails,
+              },
+            ]
+          : []),
+      ],
+      bindings: [
+        {
+          key: "left",
+          desc: t("question.prev"),
+          group: t("category.question"),
+          cmd: () => selectTab((store.tab - 1 + tabs()) % tabs()),
+        },
+        {
+          key: "h",
+          desc: t("question.prev"),
+          group: t("category.question"),
+          cmd: () => selectTab((store.tab - 1 + tabs()) % tabs()),
+        },
+        { key: "right", desc: t("question.next"), group: t("category.question"), cmd: () => selectTab((store.tab + 1) % tabs()) },
+        { key: "l", desc: t("question.next"), group: t("category.question"), cmd: () => selectTab((store.tab + 1) % tabs()) },
+        {
+          key: "tab",
+          desc: t("question.next"),
+          group: t("category.question"),
+          cmd: ({ event }: { event: { shift: boolean } }) => {
+            selectTab((store.tab + (event.shift ? -1 : 1) + tabs()) % tabs())
+          },
+        },
+        ...(confirm()
+          ? [
+              { key: "return", desc: t("question.submit_answer"), group: t("category.question"), cmd: () => submit() },
+              { key: "escape", desc: t("question.reject"), group: t("category.question"), cmd: () => reject() },
+              ...tuiConfig.keybinds.get("app.exit"),
+            ]
+          : [
+              ...Array.from({ length: max }, (_, index) => ({
+                key: String(index + 1),
+                desc: `Select answer ${index + 1}`,
+                group: t("category.question"),
+                cmd: () => {
+                  moveTo(index)
+                  selectOption()
+                },
+              })),
+              {
+                key: "up",
+                desc: t("question.prev_answer"),
+                group: t("category.question"),
+                cmd: () => moveTo((store.selected - 1 + total) % total),
+              },
+              {
+                key: "k",
+                desc: t("question.prev_answer"),
+                group: t("category.question"),
+                cmd: () => moveTo((store.selected - 1 + total) % total),
+              },
+              { key: "down", desc: t("question.next_answer"), group: t("category.question"), cmd: () => moveTo((store.selected + 1) % total) },
+              { key: "j", desc: t("question.next_answer"), group: t("category.question"), cmd: () => moveTo((store.selected + 1) % total) },
+              { key: "return", desc: t("question.select_answer"), group: t("category.question"), cmd: () => selectOption() },
+              ...(details() ? tuiConfig.keybinds.get("question.details") : []),
+              { key: "escape", desc: t("question.reject"), group: t("category.question"), cmd: () => reject() },
+              ...tuiConfig.keybinds.get("app.exit"),
+            ]),
+      ],
+    }
+  })
+
+  return (
+    <box
+      backgroundColor={theme.backgroundPanel}
+      border={["left"]}
+      borderColor={theme.accent}
+      customBorderChars={SplitBorder.customBorderChars}
+    >
+      <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1}>
+        <Show when={!single()}>
+          <box flexDirection="row" gap={1} paddingLeft={1}>
+            <For each={questions()}>
+              {(q, index) => {
+                const isActive = () => index() === store.tab
+                const isAnswered = () => {
+                  return (store.answers[index()]?.length ?? 0) > 0
+                }
+                return (
+                  <box
+                    paddingLeft={1}
+                    paddingRight={1}
+                    backgroundColor={
+                      isActive()
+                        ? theme.accent
+                        : tabHover() === index()
+                          ? theme.backgroundElement
+                          : theme.backgroundPanel
+                    }
+                    onMouseOver={() => setTabHover(index())}
+                    onMouseOut={() => setTabHover(null)}
+                    onMouseUp={() => {
+                      if (renderer.getSelection()?.getSelectedText()) return
+                      selectTab(index())
+                    }}
+                  >
+                    <text
+                      fg={
+                        isActive()
+                          ? selectedForeground(theme, theme.accent)
+                          : isAnswered()
+                            ? theme.text
+                            : theme.textMuted
+                      }
+                    >
+                      {q.header}
+                    </text>
+                  </box>
+                )
+              }}
+            </For>
+            <box
+              paddingLeft={1}
+              paddingRight={1}
+              backgroundColor={
+                confirm() ? theme.accent : tabHover() === "confirm" ? theme.backgroundElement : theme.backgroundPanel
+              }
+              onMouseOver={() => setTabHover("confirm")}
+              onMouseOut={() => setTabHover(null)}
+              onMouseUp={() => {
+                if (renderer.getSelection()?.getSelectedText()) return
+                selectTab(questions().length)
+              }}
+            >
+              <text fg={confirm() ? selectedForeground(theme, theme.accent) : theme.textMuted}>{t("question.confirm")}</text>
+            </box>
+          </box>
+        </Show>
+
+        <Show when={!confirm()}>
+          <box paddingLeft={1} gap={1}>
+            <box>
+              <text fg={theme.text}>
+                {question()?.question}
+                {multi() ? t("question.select_all_apply") : ""}
+              </text>
+            </box>
+            <box>
+              <For each={options()}>
+                {(opt, i) => {
+                  const active = () => i() === store.selected
+                  const picked = () => store.answers[store.tab]?.includes(opt.label) ?? false
+                  return (
+                    <box
+                      onMouseOver={() => moveTo(i())}
+                      onMouseDown={() => moveTo(i())}
+                      onMouseUp={() => {
+                        if (renderer.getSelection()?.getSelectedText()) return
+                        selectOption()
+                      }}
+                    >
+                      <box flexDirection="row">
+                        <box backgroundColor={active() ? theme.backgroundElement : undefined} paddingRight={1}>
+                          <text fg={active() ? tint(theme.textMuted, theme.secondary, 0.6) : theme.textMuted}>
+                            {`${i() + 1}.`}
+                          </text>
+                        </box>
+                        <box backgroundColor={active() ? theme.backgroundElement : undefined}>
+                          <text fg={active() ? theme.secondary : picked() ? theme.success : theme.text}>
+                            {multi() ? `[${picked() ? "✓" : " "}] ${opt.label}` : opt.label}
+                          </text>
+                        </box>
+                        <Show when={!multi()}>
+                          <text fg={theme.success}>{picked() ? " ✓" : ""}</text>
+                        </Show>
+                      </box>
+
+                      <box paddingLeft={3}>
+                        <text fg={theme.textMuted}>{opt.description}</text>
+                      </box>
+                    </box>
+                  )
+                }}
+              </For>
+              <Show when={custom()}>
+                <box
+                  onMouseOver={() => moveTo(options().length)}
+                  onMouseDown={() => moveTo(options().length)}
+                  onMouseUp={() => {
+                    if (renderer.getSelection()?.getSelectedText()) return
+                    selectOption()
+                  }}
+                >
+                  <box flexDirection="row">
+                    <box backgroundColor={other() ? theme.backgroundElement : undefined} paddingRight={1}>
+                      <text fg={other() ? tint(theme.textMuted, theme.secondary, 0.6) : theme.textMuted}>
+                        {`${options().length + 1}.`}
+                      </text>
+                    </box>
+                    <box backgroundColor={other() ? theme.backgroundElement : undefined}>
+                      <text fg={other() ? theme.secondary : customPicked() ? theme.success : theme.text}>
+                        {multi() ? `[${customPicked() ? "✓" : " "}] ${t("question.type_own_answer")}` : t("question.type_own_answer")}
+                      </text>
+                    </box>
+
+                    <Show when={!multi()}>
+                      <text fg={theme.success}>{customPicked() ? " ✓" : ""}</text>
+                    </Show>
+                  </box>
+                  <Show when={store.editing}>
+                    <box paddingLeft={3}>
+                      <textarea
+                        ref={(val: TextareaRenderable) => {
+                          textarea = val
+                          val.traits = { status: "ANSWER" }
+                          queueMicrotask(() => {
+                            val.focus()
+                            val.gotoLineEnd()
+                          })
+                        }}
+                        initialValue={input()}
+                        placeholder={t("question.type_own_answer")}
+                        placeholderColor={theme.textMuted}
+                        minHeight={1}
+                        maxHeight={6}
+                        textColor={theme.text}
+                        focusedTextColor={theme.text}
+                        cursorColor={theme.primary}
+                      />
+                    </box>
+                  </Show>
+                  <Show when={!store.editing && input()}>
+                    <box paddingLeft={3}>
+                      <text fg={theme.textMuted}>{input()}</text>
+                    </box>
+                  </Show>
+                </box>
+              </Show>
+            </box>
+          </box>
+        </Show>
+
+        <Show when={confirm() && !single()}>
+          <box paddingLeft={1}>
+            <text fg={theme.text}>{t("question.review")}</text>
+          </box>
+          <For each={questions()}>
+            {(q, index) => {
+              const value = () => store.answers[index()]?.join(", ") ?? ""
+              const answered = () => Boolean(value())
+              return (
+                <box paddingLeft={1}>
+                  <text>
+                    <span style={{ fg: theme.textMuted }}>{q.header}:</span>{" "}
+                    <span style={{ fg: answered() ? theme.text : theme.error }}>
+                      {answered() ? value() : t("question.not_answered")}
+                    </span>
+                  </text>
+                </box>
+              )
+            }}
+          </For>
+        </Show>
+      </box>
+      <box
+        flexDirection="row"
+        flexShrink={0}
+        gap={1}
+        paddingLeft={2}
+        paddingRight={3}
+        paddingBottom={1}
+        justifyContent="space-between"
+      >
+        <box flexDirection="row" gap={2}>
+          <Show when={!single()}>
+            <text fg={theme.text}>
+              {"⇆"} <span style={{ fg: theme.textMuted }}>tab</span>
+            </text>
+          </Show>
+          <Show when={!confirm()}>
+            <text fg={theme.text}>
+              {"↑↓"} <span style={{ fg: theme.textMuted }}>{t("question.select")}</span>
+            </text>
+          </Show>
+          <text fg={theme.text}>
+            enter{" "}
+            <span style={{ fg: theme.textMuted }}>
+              {confirm() ? t("question.submit") : multi() ? t("question.toggle") : single() ? t("question.submit") : t("question.confirm")}
+            </span>
+          </text>
+
+          <text fg={theme.text}>
+            esc <span style={{ fg: theme.textMuted }}>{t("question.dismiss")}</span>
+          </text>
+          <Show when={details()}>
+            <text fg={theme.text}>
+              {detailsKey()} <span style={{ fg: theme.textMuted }}>{t("question.view_details")}</span>
+            </text>
+          </Show>
+        </box>
+      </box>
+    </box>
+  )
+}

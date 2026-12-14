@@ -1,0 +1,762 @@
+package org.deveco.code.session.ui.messages
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import org.deveco.code.util.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.delay
+import org.deveco.code.DevEcoIcons
+import org.deveco.code.DevEcoTheme
+import org.deveco.code.MyMessageBundle
+import org.deveco.code.session.SessionController
+import org.deveco.code.session.model.conversation.AssistantContentState
+import org.deveco.code.session.model.conversation.ConversationItem
+import org.deveco.code.session.model.conversation.TurnTerminalStatus
+import org.deveco.code.session.model.isCreditExhaustedError
+import org.deveco.code.session.panel.ChangeEntry
+import org.deveco.code.session.panel.DiffCounts
+import org.deveco.code.session.panel.PanelDivider
+import org.deveco.code.session.panel.PanelTextButton
+import org.deveco.code.session.panel.panelBackground
+import org.deveco.code.session.panel.panelPath
+import org.deveco.code.session.ui.OrbitingLoadingIndicator
+import org.deveco.code.util.AnchorPopupPositionProvider
+import org.jetbrains.jewel.ui.component.Icon
+import org.jetbrains.jewel.ui.component.Text
+import org.jetbrains.jewel.ui.component.Tooltip
+import org.jetbrains.jewel.ui.icon.PathIconKey
+import org.jetbrains.jewel.ui.icons.AllIconsKeys
+
+private val CheckmarkIconKey = PathIconKey("/icons/checkmark.svg", DevEcoTheme::class.java)
+internal const val COPIED_INDICATOR_MS = 1500L
+
+@Composable
+internal fun AgentMessage(
+    item: ConversationItem.Assistant.Text,
+    onOpenUrl: (String) -> Unit = {},
+) {
+    Column(
+        Modifier.fillMaxWidth(),
+    ) {
+        if (item.text.isNotBlank()) {
+            MarkdownWithCodeBlocks(
+                text = item.text,
+                modifier = Modifier.fillMaxWidth(),
+                streaming = item.state is AssistantContentState.Streaming,
+                onUrlClick = onOpenUrl,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TurnFooter(
+    item: ConversationItem.Assistant.Text?,
+    controller: SessionController?,
+    status: TurnTerminalStatus?,
+    muted: Color,
+    modifier: Modifier = Modifier,
+    turnChanges: List<ChangeEntry> = emptyList(),
+    onFork: (() -> Unit)? = null,
+    onUndoChanges: (() -> Unit)? = null,
+    onRedoChanges: (() -> Unit)? = null,
+    undoInProgress: Boolean = false,
+    redoInProgress: Boolean = false,
+    turnChangeUndone: Boolean = false,
+    turnChangeError: String? = null,
+    onOpenChanges: ((String?) -> Unit)? = null,
+    basePath: String? = null,
+    onOpenUrl: (String) -> Unit = {},
+    changeCardModifier: Modifier = Modifier,
+) {
+    val creditExhausted = status?.errorText != null &&
+        isCreditExhaustedError(status.errorText, status.creditExhausted)
+    Column(modifier.fillMaxWidth()) {
+        if (status?.errorText != null && !creditExhausted) {
+            Text(
+                status.errorText,
+                color = muted,
+                fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(2.dp))
+        }
+        // Message actions live inside the per-message SelectionContainer. Keep
+        // their buttons out of the ancestor selection registrar so a click near
+        // text cannot cancel Compose's pointer coroutine or leak selection state.
+        DisableSelection {
+            TurnChangeCard(
+                changes = turnChanges,
+                onUndo = onUndoChanges,
+                onRedo = onRedoChanges,
+                undoing = undoInProgress,
+                redoing = redoInProgress,
+                undone = turnChangeUndone,
+                errorText = turnChangeError,
+                onOpen = onOpenChanges,
+                basePath = basePath,
+                modifier = changeCardModifier,
+            )
+            AiMessageActions(
+                item = item,
+                controller = controller,
+                status = status,
+                muted = muted,
+                onFork = onFork,
+            )
+        }
+        if (creditExhausted) {
+            Spacer(Modifier.height(4.dp))
+            CreditExhaustedDivider(status.creditMessage, muted)
+        }
+    }
+}
+
+@Composable
+internal fun AiMessageActions(
+    item: ConversationItem.Assistant.Text?,
+    controller: SessionController?,
+    status: TurnTerminalStatus?,
+    muted: Color,
+    modifier: Modifier = Modifier,
+    onFork: (() -> Unit)? = null,
+) {
+    // Copy classification for the turn footer:
+    // - a turn with answer body copies the whole turn text;
+    // - a turn without body but with a terminal error/log copies that error text;
+    // - otherwise (e.g. stopped with no output and no error) no copy button shows.
+    val errorCopyText = status?.errorText?.takeIf { it.isNotBlank() }
+    val copyText: (() -> String)? = when {
+        item != null && item.text.isNotBlank() && controller != null -> ({ controller.turnAgentText(item) })
+        errorCopyText != null -> ({ errorCopyText })
+        else -> null
+    }
+    val timestamp = status?.timestamp ?: item?.createdAt ?: 0L
+
+    // Single row layout: copy + timestamp
+    Row(
+        modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        if (copyText != null) {
+            CopyActionButtons(copyText)
+            Spacer(Modifier.width(1.dp))
+        }
+        // FeedbackActionButtons (like/dislike/report) hidden — keeping layout intact.
+        val canFork = item?.isComplete == true
+        if (canFork && onFork != null) {
+            MessageActionsMenu(onFork)
+            Spacer(Modifier.width(8.dp))
+        }
+        // Timestamp - always visible. On hover, the relative time ("13分钟前")
+        // crossfades into the full timestamp ("2026-10-20 20:05:47") in place;
+        // the Box is sized to the wider of the two so the swap never shifts layout.
+        if (timestamp > 0) {
+            val timestampInteractionSource = remember { MutableInteractionSource() }
+            val timestampHovered by timestampInteractionSource.collectIsHoveredAsState()
+            // Debounce hover: 300ms delay before showing full timestamp so quick
+            // mouse passes don't flicker; exit is immediate.
+            var hoverDebounced by remember { mutableStateOf(false) }
+            LaunchedEffect(timestampHovered) {
+                if (timestampHovered) {
+                    delay(300L)
+                    hoverDebounced = true
+                } else {
+                    hoverDebounced = false
+                }
+            }
+            var tick by remember { mutableStateOf(0) }
+
+            LaunchedEffect(timestamp) {
+                while (true) {
+                    delay(60_000L)
+                    tick++
+                }
+            }
+
+            // Keyed on tick so the relative time re-formats every minute; reading
+            // tick here (not as a bare statement) registers the snapshot read.
+            val now = remember(tick) { System.currentTimeMillis() }
+
+            val timeText = if (status != null) {
+                MessageTimeFormatter.formatWithStatus(timestamp, status.status, now)
+            } else {
+                MessageTimeFormatter.format(timestamp, now)
+            }
+            val hoverText = if (status != null) {
+                MessageTimeFormatter.formatHoverWithStatus(timestamp, status.status)
+            } else {
+                MessageTimeFormatter.formatHover(timestamp)
+            }
+
+            // Crossfade alpha: 0 = relative time, 1 = full timestamp.
+            val hoverAlpha by animateFloatAsState(
+                targetValue = if (hoverDebounced) 1f else 0f,
+                animationSpec = tween(durationMillis = 150),
+                label = "timestampHoverAlpha",
+            )
+
+            // IntrinsicSize.Max reserves the width of the wider of the two texts,
+            // so the Row layout never shifts when the displayed text changes.
+            Box(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .height(DevEcoTheme.actionButtonSize.dp)
+                    .hoverable(timestampInteractionSource),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    timeText,
+                    color = muted.copy(alpha = DevEcoTheme.mutedActionAlpha),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .wrapContentHeight(Alignment.CenterVertically)
+                        .graphicsLayer { alpha = 1f - hoverAlpha },
+                )
+                Text(
+                    hoverText,
+                    color = muted.copy(alpha = DevEcoTheme.mutedActionAlpha),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .wrapContentHeight(Alignment.CenterVertically)
+                        .graphicsLayer { alpha = hoverAlpha },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyActionButtons(copyText: () -> String) {
+    val clipboardManager = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    ActionButton(
+        onClick = {
+            clipboardManager.setText(AnnotatedString(copyText()))
+            copied = true
+        },
+        tint = DevEcoTheme.messageActionIcon,
+        hoverTint = DevEcoTheme.messageActionIcon,
+        hoverBackground = DevEcoTheme.copyActionHoverBackground,
+        tooltipText = MyMessageBundle.message("message.tooltip.copy"),
+    ) { color ->
+        if (copied) {
+            Icon(
+                key = CheckmarkIconKey,
+                contentDescription = "Copied",
+                tint = DevEcoTheme.green,
+                modifier = Modifier.size(DevEcoTheme.actionIconSize.dp),
+            )
+        } else {
+            Icon(
+                key = DevEcoIcons.iconKey("copy"),
+                contentDescription = "Copy",
+                tint = color,
+                modifier = Modifier.size(DevEcoTheme.actionIconSize.dp),
+            )
+        }
+    }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPIED_INDICATOR_MS)
+            copied = false
+        }
+    }
+}
+
+@Composable
+private fun TurnChangeCard(
+    changes: List<ChangeEntry>,
+    onUndo: (() -> Unit)?,
+    onRedo: (() -> Unit)?,
+    undoing: Boolean,
+    redoing: Boolean,
+    undone: Boolean,
+    errorText: String?,
+    onOpen: ((String?) -> Unit)?,
+    basePath: String?,
+    modifier: Modifier = Modifier,
+) {
+    if (changes.isEmpty()) return
+    var expanded by remember(changes) { mutableStateOf(false) }
+    val additions = changes.sumOf { it.additions.coerceAtLeast(0) }
+    val deletions = changes.sumOf { it.deletions.coerceAtLeast(0) }
+    val shape = RoundedCornerShape(12.dp)
+    val visibleChanges = if (expanded) changes else changes.take(3)
+
+    Column(
+        modifier.fillMaxWidth()
+            .padding(bottom = 4.dp)
+            .clip(shape)
+            .background(panelBackground)
+            .border(1.dp, DevEcoTheme.lightOverlay.copy(alpha = 0.5f), shape),
+    ) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(DevEcoTheme.subtleOverlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    DevEcoIcons.iconKey("panel-changes"),
+                    null,
+                    Modifier.size(20.dp),
+                    tint = DevEcoTheme.foreground.copy(alpha = 0.82f),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    MyMessageBundle.message("session.turn.changes.files", changes.size),
+                    color = DevEcoTheme.foreground,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!undone) {
+                    Spacer(Modifier.height(3.dp))
+                    Row { DiffCounts(additions, deletions, fontSize = 12.sp) }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (undone) {
+                    if (onRedo != null) {
+                        TurnTextAction(
+                            if (redoing) {
+                                MyMessageBundle.message("session.turn.changes.redoing")
+                            } else {
+                                MyMessageBundle.message("session.turn.changes.redo")
+                            },
+                            DevEcoTheme.foreground.copy(alpha = 0.82f),
+                            enabled = !redoing && changes.none { it.isMove },
+                            busy = redoing,
+                            icon = if (redoing) null else AllIconsKeys.Actions.Rollback,
+                            onClick = onRedo,
+                        )
+                    }
+                } else if (onUndo != null) {
+                    TurnTextAction(
+                        if (undoing) {
+                            MyMessageBundle.message("session.turn.changes.reverting")
+                        } else {
+                            MyMessageBundle.message("session.turn.changes.revert")
+                        },
+                        DevEcoTheme.foreground.copy(alpha = 0.82f),
+                        danger = true,
+                        enabled = !undoing && changes.none { it.isMove },
+                        busy = undoing,
+                        icon = if (undoing) null else AllIconsKeys.Actions.Rollback,
+                        onClick = onUndo,
+                    )
+                }
+                if (onOpen != null) {
+                    Spacer(Modifier.width(8.dp))
+                    PanelTextButton(MyMessageBundle.message("session.turn.changes.view")) {
+                        onOpen(changes.firstOrNull()?.path)
+                    }
+                }
+            }
+        }
+        if (!errorText.isNullOrBlank()) {
+            Text(
+                errorText,
+                color = DevEcoTheme.danger,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        PanelDivider()
+        Column(Modifier.animateContentSize(animationSpec = tween(180))) {
+            visibleChanges.forEach { change ->
+                val rowInteraction = remember(change.path) { MutableInteractionSource() }
+                val rowHovered by rowInteraction.collectIsHoveredAsState()
+                Row(
+                    Modifier.fillMaxWidth()
+                        .height(27.dp)
+                        .background(if (rowHovered) DevEcoTheme.hover.copy(alpha = 0.25f) else Color.Transparent)
+                        .hoverable(rowInteraction)
+                        .clickable(
+                            interactionSource = rowInteraction,
+                            indication = null,
+                            enabled = onOpen != null,
+                        ) { onOpen?.invoke(change.path) }
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MiddleEllipsisPath(
+                        path = panelPath(basePath, change.path),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    if (!undone) {
+                        Row {
+                            DiffCounts(change.additions, change.deletions, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+        if (changes.size > 3) {
+            PanelDivider()
+            Row(
+                Modifier.fillMaxWidth()
+                    .height(40.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    if (expanded) {
+                        MyMessageBundle.message("session.turn.changes.collapse")
+                    } else {
+                        MyMessageBundle.message("session.turn.changes.showMore", changes.size - 3)
+                    },
+                    color = DevEcoTheme.foreground.copy(alpha = 0.82f),
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    AllIconsKeys.General.ChevronDown,
+                    null,
+                    Modifier.size(12.dp).graphicsLayer { rotationZ = if (expanded) 180f else 0f },
+                    tint = DevEcoTheme.foreground.copy(alpha = 0.82f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiddleEllipsisPath(path: String, modifier: Modifier = Modifier) {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+    BoxWithConstraints(modifier) {
+        val maxWidthPx = with(density) { maxWidth.toPx() }.toInt()
+        val displayPath = remember(path, maxWidthPx) {
+            if (textMeasurer.measure(path, style, constraints = Constraints(maxWidth = Constraints.Infinity)).size.width <= maxWidthPx) {
+                path
+            } else {
+                var removeCount = 1
+                var best = path.substringAfterLast('/')
+                while (removeCount < path.length) {
+                    var prefixEnd = (path.length - removeCount) / 2
+                    var suffixStart = prefixEnd + removeCount
+                    val fileStart = path.lastIndexOf('/') + 1
+                    if (suffixStart < fileStart) {
+                        prefixEnd = (fileStart - removeCount).coerceAtLeast(0)
+                        suffixStart = prefixEnd + removeCount
+                    }
+                    val candidate = path.take(prefixEnd) + "…" + path.substring(suffixStart)
+                    if (textMeasurer.measure(candidate, style, constraints = Constraints(maxWidth = Constraints.Infinity)).size.width <= maxWidthPx) {
+                        best = candidate
+                        break
+                    }
+                    removeCount++
+                }
+                best
+            }
+        }
+        Text(
+            displayPath,
+            color = DevEcoTheme.foreground.copy(alpha = 0.86f),
+            style = style,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+        )
+    }
+}
+
+@Composable
+private fun TurnTextAction(
+    text: String,
+    muted: Color,
+    danger: Boolean = false,
+    enabled: Boolean = true,
+    busy: Boolean = false,
+    icon: org.jetbrains.jewel.ui.icon.IconKey? = null,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val accent = if (danger) DevEcoTheme.danger else DevEcoTheme.linkAccent
+    val background by animateColorAsState(
+        targetValue = when {
+            busy -> accent.copy(alpha = 0.16f)
+            pressed -> accent.copy(alpha = 0.26f)
+            hovered -> accent.copy(alpha = 0.12f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(90),
+        label = "turnActionBackground",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = when {
+            busy -> accent
+            !enabled -> muted.copy(alpha = 0.5f)
+            hovered || pressed -> accent
+            else -> muted
+        },
+        animationSpec = tween(90),
+        label = "turnActionContent",
+    )
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(background)
+            .hoverable(interaction, enabled = enabled)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .semantics { role = Role.Button }
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, null, Modifier.size(12.dp), tint = contentColor)
+                if (!busy) Spacer(Modifier.width(4.dp))
+            }
+            if (busy) {
+                OrbitingLoadingIndicator(
+                    modifier = Modifier.size(10.dp),
+                    ringColor = accent,
+                    ballColor = accent,
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                text,
+                color = contentColor,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+/**
+ * Two-step message actions: the ellipsis only opens the menu, and the menu
+ * entry performs the action. The popup is focusable so clicking elsewhere
+ * dismisses it. Focus is cleared when opening and closing so the trigger does
+ * not keep its focused blue highlight.
+ */
+@Composable
+private fun MessageActionsMenu(onFork: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    // The fork re-binds the chat editor to the new session, which replaces the
+    // whole conversation compose tree. Running it in the same frame as the
+    // popup's disposal leaves a focusable popup whose host is already gone,
+    // and that orphan keeps swallowing every later click. The action is parked
+    // until the popup has left composition for one full frame.
+    var pendingFork by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val closeMenu = {
+        open = false
+        focusManager.clearFocus()
+    }
+    LaunchedEffect(open) {
+        if (!open && pendingFork) {
+            pendingFork = false
+            withFrameNanos { }
+            onFork()
+        }
+    }
+    // Everything here lives inside the per-message SelectionContainer. Popups
+    // declared inside it (this menu, the trigger's tooltip) render in a separate
+    // layout root but still inherit its SelectionRegistrar, so their text nodes
+    // subscribe to a registrar whose other nodes are in another tree. When the
+    // popup goes away the stale node is unsubscribed on the next pointer flush,
+    // and SelectionRegistrar.sort throws "layouts are not part of the same
+    // hierarchy" before that cleanup runs, killing the input coroutine and
+    // freezing the panel. Cut the registrar off above the trigger so neither
+    // the tooltip nor the menu can subscribe.
+    DisableSelection {
+        Box {
+            ActionButton(
+                onClick = {
+                    if (open) {
+                        closeMenu()
+                    } else {
+                        focusManager.clearFocus()
+                        open = true
+                    }
+                },
+                tint = DevEcoTheme.messageActionIcon,
+                hoverTint = DevEcoTheme.messageActionIcon,
+                hoverBackground = DevEcoTheme.copyActionHoverBackground,
+                tooltipText = MyMessageBundle.message("message.menu.more"),
+                contentDescription = MyMessageBundle.message("message.menu.more"),
+            ) { color ->
+                Text(
+                    "⋯",
+                    color = color,
+                    fontSize = 15.sp,
+                )
+            }
+            if (open) {
+                // Below the trigger, left edges aligned so the menu hangs to
+                // the right of the trigger; flips above only when there is not
+                // enough room underneath.
+                val provider = remember { AnchorPopupPositionProvider(preferAbove = false, alignEnd = false) }
+                Popup(
+                    popupPositionProvider = provider,
+                    onDismissRequest = closeMenu,
+                    properties = PopupProperties(
+                        focusable = true,
+                        dismissOnBackPress = true,
+                        dismissOnClickOutside = true,
+                    ),
+                ) {
+                    Column(
+                        Modifier
+                            .width(IntrinsicSize.Max)
+                            .widthIn(min = 132.dp, max = 240.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DevEcoTheme.popupBackground)
+                            .border(1.dp, DevEcoTheme.popupBorder, RoundedCornerShape(8.dp))
+                            .padding(vertical = 4.dp),
+                    ) {
+                        // Match the reply body's text colour: the muted grey
+                        // used for the footer is too dim on the popup surface.
+                        MenuEntry(MyMessageBundle.message("message.menu.fork"), DevEcoTheme.foreground) {
+                            closeMenu()
+                            pendingFork = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuEntry(text: String, muted: Color, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        Modifier.fillMaxWidth()
+            .background(if (hovered) DevEcoTheme.popupBorder.copy(alpha = 0.35f) else Color.Transparent)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text,
+            color = muted,
+            fontSize = 12.sp,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ActionButton(
+    onClick: () -> Unit,
+    tint: Color,
+    hoverTint: Color,
+    enabled: Boolean = true,
+    tooltipText: String? = null,
+    disabledTooltipText: String? = null,
+    contentDescription: String? = tooltipText,
+    hoverBackground: Color? = null,
+    interactionSource: MutableInteractionSource? = null,
+    content: @Composable (Color) -> Unit,
+) {
+    val source = interactionSource ?: remember { MutableInteractionSource() }
+    val hovered by source.collectIsHoveredAsState()
+    val focused by source.collectIsFocusedAsState()
+    val bgColor = if (enabled && (hovered || focused)) {
+        hoverBackground ?: hoverTint.copy(alpha = 0.12f)
+    } else {
+        Color.Transparent
+    }
+    val contentColor = when {
+        !enabled -> tint.copy(alpha = 0.4f)
+        hovered || focused -> hoverTint
+        else -> tint
+    }
+    val button = @Composable {
+        Box(
+            Modifier
+                .size(DevEcoTheme.actionButtonSize.dp)
+                .clip(RoundedCornerShape(DevEcoTheme.actionButtonRadius.dp))
+                .background(bgColor)
+                .hoverable(source, enabled = enabled)
+                .focusable(enabled = enabled, interactionSource = source)
+                .semantics {
+                    role = Role.Button
+                    contentDescription?.let { this.contentDescription = it }
+                }
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = source,
+                    indication = null,
+                ) {
+                    onClick()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            content(contentColor)
+        }
+    }
+    // Platform-native tooltip: Jewel's IntUi bridge feeds it the IDE's own show
+    // delays, ToolTip.* colors and corner radius, so timing, placement and look
+    // match the Swing tooltips elsewhere in the IDE.
+    val effectiveTooltip = if (enabled) tooltipText else disabledTooltipText
+    if (effectiveTooltip != null) {
+        Tooltip(tooltip = { Text(effectiveTooltip, fontSize = 12.sp) }) { button() }
+    } else {
+        button()
+}
+}
