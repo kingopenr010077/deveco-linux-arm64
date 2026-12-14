@@ -66,6 +66,29 @@ cd ~/your-project && deveco
 
 其余代码与上游保持一致。
 
+## 升级
+
+安装 0.2.6 及以上版本后，`deveco upgrade` 会自动走本仓库的 Release（Linux 分支），不再请求上游只发布 macOS/Windows 的 GitCode 安装脚本：
+
+```bash
+deveco upgrade            # 升级到本仓库最新版
+deveco upgrade 0.3.0      # 指定版本
+```
+
+> 0.1.0 是首次构建，代码里还没有 Linux 升级分支，需手动跑一次 `install-linux.sh -v 0.2.6` 跨过来。
+
+`Sync Upstream Release` 工作流每天 04:00 检查上游 gitcode 最新 Release，发现新版本会自动用「上游源码 + `patches/linux-arm64.patch`」构建并发布，因此升级链路可长期自维持。
+
+### install-linux.sh 支持的调用约定
+
+| 方式 | 说明 |
+|------|------|
+| `-v 0.2.6` | 指定版本 |
+| `-b ./deveco` | 从本地二进制安装 |
+| `VERSION=0.2.6` | 环境变量指定版本（`deveco upgrade` 内部使用） |
+| `DEVECO_MIRROR=https://ghproxy.imciel.com` | 走加速镜像 |
+| `DEVECO_REPO=owner/repo` | 覆盖 Release 仓库 |
+
 ## 验证结果（proot Ubuntu 26.04 / ARM64）
 
 | 项目 | 结果 |
@@ -76,6 +99,14 @@ cd ~/your-project && deveco
 | TUI 启动（pty） | 正常渲染 banner 与安全确认界面（opentui 原生库加载成功） |
 | 内置 ripgrep | `ripgrep 15.0.0` |
 | 安装脚本（镜像 + aria2c 多线程） | ~7.9 MB/s，安装成功 |
+
+### 0.2.6 追加验证
+
+| 项目 | 结果 |
+|------|------|
+| `deveco upgrade`（已是新版） | `0.2.6 is not newer than 0.2.6` ✅ |
+| `latest()` 走 GitHub 而非 GitCode | 用不存在的 `DEVECO_LINUX_REPO` 得到 `404 https://api.github.com/...` ✅ |
+| `VERSION=v0.2.6` 环境变量安装 | 与 `deveco upgrade` 的调用约定一致，安装成功 ✅ |
 
 ## 已知限制
 

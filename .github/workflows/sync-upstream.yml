@@ -1,0 +1,56 @@
+name: Sync Upstream Release
+
+# 每天检查上游（gitcode openharmony-sig/deveco-code）最新 Release，
+# 若比本仓库最新 Release 新，则自动用 upstream 源码 + patches 构建并发布，
+# 这样 proot Ubuntu 里的 `deveco upgrade` 始终能拿到新版本。
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    name: check upstream
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: 比较上游与本仓库最新版本
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          up=$(curl -fsSL "https://gitcode.com/api/v5/repos/openharmony-sig/deveco-code/releases/latest" \
+            | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 \
+            | sed 's/.*"v\{0,1\}\([^"]*\)"/\1/')
+          ours=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // "0.0.0"' | sed 's/^v//')
+          echo "upstream=$up ours=$ours"
+          if [ -z "$up" ]; then
+            echo "::warning::无法获取上游版本，跳过"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          newest=$(printf '%s\n%s\n' "$up" "$ours" | sort -V | tail -1)
+          if [ "$newest" = "$ours" ]; then
+            echo "已是最新，无需构建"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "发现新版本 $up，触发构建"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "version=$up" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 触发 Linux ARM64 构建（上游源码 + 补丁）
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build-linux-arm64.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            -f version="${{ steps.check.outputs.version }}" \
+            -f source=upstream \
+            -f publish_release=true
