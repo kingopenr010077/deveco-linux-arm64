@@ -25,7 +25,8 @@ usage() {
   exit 0
 }
 
-version=""
+version="${VERSION:-}"
+version="${version#v}"
 local_binary=""
 while [ $# -gt 0 ]; do
   case "$1" in

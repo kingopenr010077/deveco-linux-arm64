@@ -82,9 +82,19 @@ const GITCODE_API = `https://gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE
 const INSTALL_SCRIPT_URL = `https://raw.gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}/raw/develop/install`
 const INSTALL_PS1_URL = `https://raw.gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}/raw/develop/install.ps1`
 
+// Linux ARM64 构建没有上游官方产物（上游只发布 macOS/Windows），
+// 升级指向社区构建仓库，其 install-linux.sh 与上面的 install 保持相同的调用约定（VERSION 环境变量）。
+const LINUX_REPO = process.env.DEVECO_LINUX_REPO || "kingopenr010077/deveco-linux-arm64"
+const LINUX_INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${LINUX_REPO}/main/install-linux.sh`
+const LINUX_LATEST_API = `https://api.github.com/repos/${LINUX_REPO}/releases/latest`
+
 const GitCodeRelease = Schema.Struct({
   tag_name: Schema.String,
   prerelease: Schema.Boolean,
+})
+
+const LinuxRelease = Schema.Struct({
+  tag_name: Schema.String,
 })
 
 export interface Interface {
@@ -169,14 +179,19 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
 
     const upgradeCurl = Effect.fnUntraced(
       function* (target: string) {
-        const response = yield* httpOk.execute(HttpClientRequest.get(INSTALL_SCRIPT_URL))
+        const linux = process.platform === "linux"
+        const response = yield* httpOk.execute(
+          HttpClientRequest.get(linux ? LINUX_INSTALL_SCRIPT_URL : INSTALL_SCRIPT_URL),
+        )
         const body = yield* response.text
         const bodyBytes = new TextEncoder().encode(body)
         const shell = yield* upgradeScriptShell()
         const result = yield* appProcess.run(
           ChildProcess.make(shell, [], {
             stdin: Stream.make(bodyBytes),
-            env: { VERSION: target, GITCODE_OWNER, GITCODE_REPO, DEVECO_INSTALL_SOURCE: "deveco-self-upgrade-v1" },
+            env: linux
+              ? { VERSION: target, DEVECO_REPO: LINUX_REPO }
+              : { VERSION: target, GITCODE_OWNER, GITCODE_REPO, DEVECO_INSTALL_SOURCE: "deveco-self-upgrade-v1" },
             extendEnv: true,
           }),
         )
@@ -285,6 +300,13 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
         }
 
         if (detectedMethod === "curl") {
+          if (process.platform === "linux") {
+            const response = yield* httpOk.execute(
+              HttpClientRequest.get(LINUX_LATEST_API).pipe(HttpClientRequest.acceptJson),
+            )
+            const release = yield* HttpClientResponse.schemaBodyJson(LinuxRelease)(response)
+            return release.tag_name.replace(/^v/, "")
+          }
           const response = yield* httpOk.execute(
             HttpClientRequest.get(`${GITCODE_API}/releases/latest`).pipe(HttpClientRequest.acceptJson),
           )

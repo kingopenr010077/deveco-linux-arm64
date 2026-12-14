@@ -1,0 +1,111 @@
+diff --git a/packages/opencode/script/build.ts b/packages/opencode/script/build.ts
+index 498d93d..97a70ad 100755
+--- a/packages/opencode/script/build.ts
++++ b/packages/opencode/script/build.ts
+@@ -111,6 +111,14 @@ const allTargets: {
+     arch: "x64",
+     avx2: false,
+   },
++  {
++    os: "linux",
++    arch: "arm64",
++  },
++  {
++    os: "linux",
++    arch: "x64",
++  },
+ ]
+ 
+ function targetName(item: (typeof allTargets)[number]) {
+@@ -155,6 +163,8 @@ const rgArchiveMap: Record<string, { archive: string; binary: string }> = {
+   "darwin-arm64": { archive: `ripgrep-${RG_VERSION}-aarch64-apple-darwin.tar.gz`, binary: "rg" },
+   "darwin-x64": { archive: `ripgrep-${RG_VERSION}-x86_64-apple-darwin.tar.gz`, binary: "rg" },
+   "win32-x64": { archive: `ripgrep-${RG_VERSION}-x86_64-pc-windows-msvc.zip`, binary: "rg.exe" },
++  "linux-arm64": { archive: `ripgrep-${RG_VERSION}-aarch64-unknown-linux-gnu.tar.gz`, binary: "rg" },
++  "linux-x64": { archive: `ripgrep-${RG_VERSION}-x86_64-unknown-linux-gnu.tar.gz`, binary: "rg" },
+ }
+ 
+ const binaries: Record<string, string> = {}
+diff --git a/packages/opencode/script/postinstall.ts b/packages/opencode/script/postinstall.ts
+index 3979169..db95772 100644
+--- a/packages/opencode/script/postinstall.ts
++++ b/packages/opencode/script/postinstall.ts
+@@ -38,13 +38,15 @@ const registryBase = (process.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs
+ const cacheDir = path.join(dir, ".build-cache")
+ const rgCacheDir = path.join(cacheDir, "ripgrep")
+ 
+-const supportedPlatforms = new Set(["darwin-arm64", "darwin-x64", "win32-x64"])
++const supportedPlatforms = new Set(["darwin-arm64", "darwin-x64", "win32-x64", "linux-arm64", "linux-x64"])
+ 
+ // npm package + binary name per platform. Tarball layout: package/bin/<binary>.
+ const rgNpmMap: Record<string, { pkg: string; binary: string }> = {
+   "darwin-arm64": { pkg: "@vscode/ripgrep-darwin-arm64", binary: "rg" },
+   "darwin-x64":   { pkg: "@vscode/ripgrep-darwin-x64",   binary: "rg" },
+   "win32-x64":    { pkg: "@vscode/ripgrep-win32-x64",    binary: "rg.exe" },
++  "linux-arm64":  { pkg: "@vscode/ripgrep-linux-arm64",  binary: "rg" },
++  "linux-x64":    { pkg: "@vscode/ripgrep-linux-x64",    binary: "rg" },
+ }
+ 
+ // --- Download helpers ---
+diff --git a/packages/opencode/src/installation/index.ts b/packages/opencode/src/installation/index.ts
+index f556e0f..fdd46b7 100644
+--- a/packages/opencode/src/installation/index.ts
++++ b/packages/opencode/src/installation/index.ts
+@@ -82,11 +82,21 @@ const GITCODE_API = `https://gitcode.com/api/v5/repos/${GITCODE_OWNER}/${GITCODE
+ const INSTALL_SCRIPT_URL = `https://raw.gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}/raw/develop/install`
+ const INSTALL_PS1_URL = `https://raw.gitcode.com/${GITCODE_OWNER}/${GITCODE_REPO}/raw/develop/install.ps1`
+ 
++// Linux ARM64 构建没有上游官方产物（上游只发布 macOS/Windows），
++// 升级指向社区构建仓库，其 install-linux.sh 与上面的 install 保持相同的调用约定（VERSION 环境变量）。
++const LINUX_REPO = process.env.DEVECO_LINUX_REPO || "kingopenr010077/deveco-linux-arm64"
++const LINUX_INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${LINUX_REPO}/main/install-linux.sh`
++const LINUX_LATEST_API = `https://api.github.com/repos/${LINUX_REPO}/releases/latest`
++
+ const GitCodeRelease = Schema.Struct({
+   tag_name: Schema.String,
+   prerelease: Schema.Boolean,
+ })
+ 
++const LinuxRelease = Schema.Struct({
++  tag_name: Schema.String,
++})
++
+ export interface Interface {
+   readonly info: () => Effect.Effect<Info>
+   readonly method: () => Effect.Effect<Method>
+@@ -169,14 +179,19 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
+ 
+     const upgradeCurl = Effect.fnUntraced(
+       function* (target: string) {
+-        const response = yield* httpOk.execute(HttpClientRequest.get(INSTALL_SCRIPT_URL))
++        const linux = process.platform === "linux"
++        const response = yield* httpOk.execute(
++          HttpClientRequest.get(linux ? LINUX_INSTALL_SCRIPT_URL : INSTALL_SCRIPT_URL),
++        )
+         const body = yield* response.text
+         const bodyBytes = new TextEncoder().encode(body)
+         const shell = yield* upgradeScriptShell()
+         const result = yield* appProcess.run(
+           ChildProcess.make(shell, [], {
+             stdin: Stream.make(bodyBytes),
+-            env: { VERSION: target, GITCODE_OWNER, GITCODE_REPO, DEVECO_INSTALL_SOURCE: "deveco-self-upgrade-v1" },
++            env: linux
++              ? { VERSION: target, DEVECO_REPO: LINUX_REPO }
++              : { VERSION: target, GITCODE_OWNER, GITCODE_REPO, DEVECO_INSTALL_SOURCE: "deveco-self-upgrade-v1" },
+             extendEnv: true,
+           }),
+         )
+@@ -285,6 +300,13 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
+         }
+ 
+         if (detectedMethod === "curl") {
++          if (process.platform === "linux") {
++            const response = yield* httpOk.execute(
++              HttpClientRequest.get(LINUX_LATEST_API).pipe(HttpClientRequest.acceptJson),
++            )
++            const release = yield* HttpClientResponse.schemaBodyJson(LinuxRelease)(response)
++            return release.tag_name.replace(/^v/, "")
++          }
+           const response = yield* httpOk.execute(
+             HttpClientRequest.get(`${GITCODE_API}/releases/latest`).pipe(HttpClientRequest.acceptJson),
+           )
