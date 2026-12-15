@@ -117,6 +117,23 @@ else
   install_tree "$work" "$version"
 fi
 
+# ── 无声卡时静音 ALSA ──────────────────────────────────────
+# proot 容器内没有 /dev/snd。TUI 在任务完成/需要你注意时会播放提示音，
+# ALSA 初始化失败会向 stderr 输出几十行报错，直接把界面刷乱。
+# 把默认 PCM 与 control 设备指到 null 插件：调用成功但不出声、不报错。
+if [ ! -d /dev/snd ] && [ ! -e /etc/asound.conf ] && [ -w /etc ]; then
+  cat > /etc/asound.conf <<'ASOUND'
+pcm.!default {
+    type null
+}
+
+ctl.!default {
+    type null
+}
+ASOUND
+  info "未检测到声卡，已写入 /etc/asound.conf 将 ALSA 静音（消除 TUI 提示音报错刷屏）"
+fi
+
 # ── PATH 提示 ───────────────────────────────────────────────
 case ":$PATH:" in
   *":$BIN_DIR:"*) ok "deveco 已可用：$($BIN_LINK --version 2>/dev/null || echo '?')" ;;

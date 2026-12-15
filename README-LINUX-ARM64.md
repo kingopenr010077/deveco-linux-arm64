@@ -185,6 +185,48 @@ deveco run --model "openrouter/nvidia/nemotron-3.5-lightning:free" "..."
 
 TUI 内用 `/models` 切换。
 
+## TUI 提示音导致 ALSA 报错刷屏（proot 无 /dev/snd）
+
+现象：提交问题后，思考/处理过程中屏幕突然闪现几十行
+
+```
+ALSA lib confmisc.c:1342:(snd_func_refer) error evaluating name
+ALSA lib pcm.c:2722:(snd_pcm_open_noupdate) Unknown PCM dmix:0,0
+ALSA lib confmisc.c:165:(snd_config_get_card) Cannot get card index for 0
+```
+
+界面被冲掉、内容短暂消失，随后重绘恢复，不影响最终回答。
+
+原因：TUI 的 attention 提示音走 `@opentui/core` 的音频引擎（`packages/tui/src/audio.ts`），`attention.sound` 默认为 `true`（`packages/tui/src/config/index.tsx`）。proot 容器没有 `/dev/snd`，音频引擎初始化 ALSA 失败，经 stderr 刷到终端上。
+
+修复（安装脚本已自动执行，手动等价做法）：
+
+```bash
+cat > /etc/asound.conf <<'EOF'
+pcm.!default {
+    type null
+}
+
+ctl.!default {
+    type null
+}
+EOF
+```
+
+音频调用仍然"成功"，但输出到 null 设备，不出声也不报错。
+
+验证：
+
+```bash
+cd <repo>/packages/tui
+echo 'import { Audio } from "@opentui/core"; const a = Audio.create({ autoStart: true }); console.log("started:", a.isStarted()); a.dispose()' > /tmp/t.ts
+cp /tmp/t.ts ./t-tmp.ts && bun run ./t-tmp.ts; rm -f ./t-tmp.ts
+# 修复前：几十行 ALSA lib 报错
+# 修复后：started: true
+```
+
+也可在 TUI 内用 `/sound` 打开声音设置面板关闭提示音（存 KV，优先级高于配置文件）。注意 `attention` **只接受在 TUI 配置层**，写进项目级 `deveco.jsonc` 会报 `Unrecognized key: attention`。
+
 ## 已知限制
 
 - **权限沙箱在 Linux 上不可用**：`@bitfun-ai/sandbox` 只提供 darwin / win32 原生包。上游代码对非 macOS 是 fail-closed（懒加载时抛 `UnsupportedPlatform`），因此 Linux 上以完全访问模式运行，不影响主流程。
