@@ -132,6 +132,45 @@ cat ~/.local/share/deveco/login-url.txt
 - 仅支持中国区华为账号，非中国区会返回 451 / 「仅支持中国区账号」
 - 内置模型请求会先做实名/协议校验，未实名时 TUI 会引导
 
+## 跳过启动引导与加速启动
+
+每次启动 TUI 都要过一遍「Configure DevEco Studio Path → 同意条款」，且大目录下启动要几分钟。原因与解法：
+
+| 卡点 | 触发条件 | 解法 |
+|---|---|---|
+| `Configure DevEco Studio Path` | `hasConfiguredDevEcoHome()` 为假（`DEVECO_HOME` 为空且没有已保存路径） | 设 `DEVECO_HOME` 为任意存在的目录 |
+| 产品协议页 | `productAgreementDetails().accepted` 为假 | 接受一次即写入 `~/.local/state/deveco/product-agreement.json`，之后永久生效 |
+| `review_required` 协议页 | 服务端要求新版本协议 | 只能重新接受，属正常合规提示 |
+| 启动递归遍历目录 | `FileWatcher` 用 inotify 递归订阅工作目录 | `DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true` |
+| `project copy refresh` 整目录复制 | 选中项目时复制快照 | `DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1` |
+
+写入 `/etc/profile.d/00-deveco-home.sh`（对 wrapper 的 `bash -lc` 和登录 shell 都生效）：
+
+```bash
+export DEVECO_HOME=/opt/devecostudio
+export DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true
+export DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1
+```
+
+先建好目录：`mkdir -p /opt/devecostudio`。`hasConfiguredDevEcoHome()` 只看 `DEVECO_HOME` 是否非空，不校验内容，但指向存在的目录可避免 `shell`/`skill` 两个工具在拼接 PATH 与探测内置技能时报路径不存在。
+
+验证：
+
+```bash
+cd <repo>/packages/opencode
+DEVECO_HOME=/opt/devecostudio bun -e '
+import { hasConfiguredDevEcoHome } from "./src/tool/lib/env"
+import { productAgreementDetails } from "./src/cli/deveco-product-agreement"
+console.log("studio:", await hasConfiguredDevEcoHome())
+const p = await productAgreementDetails()
+console.log("accepted:", p.accepted, "upload:", p.upload.state)
+'
+# studio: true
+# accepted: true upload: pending
+```
+
+副作用：关闭 file watcher 后编辑文件不会实时触发刷新（LSP 诊断、依赖变更提示不自动更新）；关闭 copy-on-select 后不再生成项目工作副本。proot 下 `fs.inotify.max_user_watches` 只有 4096，监听本来就不完整，因此这份取舍通常划算。
+
 ## 在 Termux 里一条命令启动（推荐）
 
 不想每次敲 `proot-distro login ubuntu` 再进容器，就在 **Termux 原生环境**装一个透传命令：
