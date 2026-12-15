@@ -158,6 +158,29 @@ PYKV
   info "已关闭崩溃日志上传提示（可在 TUI 隐私设置里重新打开）"
 fi
 
+# ── 跳过启动引导的环境变量 ──────────────────────────────────
+# 这些变量只在登录 shell 生效；wrapper 用 `bash -lc`，因此覆盖两种启动方式。
+# 已存在时不覆盖，避免踩掉用户的定制。
+PROFILE_FILE=/etc/profile.d/00-deveco-home.sh
+STUDIO_HOME="${DEVECO_HOME_DIR:-/opt/devecostudio}"
+mkdir -p "$STUDIO_HOME" 2>/dev/null || true
+if [ -d /etc/profile.d ] && [ -w /etc/profile.d ] && [ ! -e "$PROFILE_FILE" ]; then
+  cat > "$PROFILE_FILE" <<PROFILE
+# DevEco Code 启动优化（由 install-linux.sh 生成）
+# 1) 跳过 "Configure DevEco Studio Path"：只要求变量非空且目录存在
+export DEVECO_HOME=$STUDIO_HOME
+# 2) 跳过 "Safety Check: Is this a project you trust?"（home 目录永远弹窗）
+export DEVECO_TRUST=1
+# 3) 关闭文件监听（inotify 递归订阅会遍历工作目录）
+export DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true
+# 4) 关闭选中项目时的整目录复制
+export DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1
+# 5) 清掉上次被强杀留下的标记，避免启动弹出 Collect Logs 页
+rm -f "\$HOME/.local/share/deveco/log/.running-"* 2>/dev/null || true
+PROFILE
+  info "已写入启动优化环境变量：$PROFILE_FILE"
+fi
+
 # ── PATH 提示 ───────────────────────────────────────────────
 case ":$PATH:" in
   *":$BIN_DIR:"*) ok "deveco 已可用：$($BIN_LINK --version 2>/dev/null || echo '?')" ;;
