@@ -143,6 +143,7 @@ cat ~/.local/share/deveco/login-url.txt
 | `review_required` 协议页 | 服务端要求新版本协议 | 只能重新接受，属正常合规提示 |
 | 启动递归遍历目录 | `FileWatcher` 用 inotify 递归订阅工作目录 | `DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true` |
 | `project copy refresh` 整目录复制 | 选中项目时复制快照 | `DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1` |
+| 在超大目录里启动 | deveco 启动时扫描工作目录，文件越多越慢 | 换到一个只有少量文件的目录启动（见下节） |
 
 写入 `/etc/profile.d/00-deveco-home.sh`（对 wrapper 的 `bash -lc` 和登录 shell 都生效）：
 
@@ -171,6 +172,41 @@ console.log("accepted:", p.accepted, "upload:", p.upload.state)
 
 副作用：关闭 file watcher 后编辑文件不会实时触发刷新（LSP 诊断、依赖变更提示不自动更新）；关闭 copy-on-select 后不再生成项目工作副本。proot 下 `fs.inotify.max_user_watches` 只有 4096，监听本来就不完整，因此这份取舍通常划算。
 
+### 不要拿 home 目录当启动目录
+
+deveco 启动时会扫描工作目录。Termux 的 home 是重灾区：
+
+```bash
+cd /data/data/com.termux/files/home
+time find . -type f | wc -l
+# 715614
+# real 2m19.283s
+```
+
+七十多万个文件，单是遍历一遍就要 **139 秒**，TUI 在这段时间里既不显示界面也不响应。实测同一台机器、同一份二进制：
+
+| 启动目录 | 进入 `Ask anything` 耗时 |
+|---|---|
+| `/data/data/com.termux/files/home`（71.5 万文件） | 78 ~ 121 秒 |
+| `/tmp/emptydir`（空） | 1 ~ 5 秒完成初始化，22 秒进对话 |
+| `/root/deveco-work`（1 个文件） | **20.2 秒** |
+
+所以推荐固定一个干净目录当默认工作目录：
+
+```bash
+mkdir -p /root/deveco-work
+```
+
+Termux 包装脚本（`termux-deveco.sh`）默认就切到 `/root/deveco-work`，从任何目录敲 `deveco` 都不再扫描 home。需要改目录时：
+
+```bash
+DEVECO_WORKDIR=/root/work/myproject deveco   # 指定容器内目录
+DEVECO_HERE=1 deveco                         # 沿用当前目录（当前目录很大时不要用）
+```
+
+要在某个真实项目里工作时指定该项目目录即可；只是随便问问题时留在干净目录最省时间。
+
+
 ## 在 Termux 里一条命令启动（推荐）
 
 不想每次敲 `proot-distro login ubuntu` 再进容器，就在 **Termux 原生环境**装一个透传命令：
@@ -190,7 +226,8 @@ deveco upgrade         # 升级
 包装脚本做的事：
 
 - `proot-distro login ubuntu --shared-tmp -- /bin/bash -lc ...`
-- 把当前 Termux 目录带进容器（`cd` 失败也只是退回容器默认目录，不阻断启动）
+- 默认进入容器内的 `/root/deveco-work`（只有一个说明文件的干净目录），避免扫描巨大的 home 目录
+- `DEVECO_WORKDIR=/路径` 指定其他目录，`DEVECO_HERE=1` 才沿用当前 Termux 目录
 - 参数原样透传给容器内的 `/root/.local/bin/deveco`
 - 容器内没装 deveco 时给出安装提示并非零退出
 

@@ -35,8 +35,9 @@ cat > "$TARGET" <<'WRAPPER'
 #   deveco upgrade        # 升级到最新版
 #   deveco --version
 #
-# 工作目录保持为当前 Termux 目录，参数原样透传。
+# 默认在容器内的干净目录启动，参数原样透传。
 # 可用 DEVECO_DISTRO 覆盖发行版名（默认 ubuntu）。
+# 可用 DEVECO_WORKDIR 指定其他工作目录，或用 DEVECO_HERE=1 沿用当前目录。
 
 set -euo pipefail
 
@@ -47,19 +48,29 @@ if ! command -v proot-distro >/dev/null 2>&1; then
   exit 1
 fi
 
+# deveco 启动时会扫描工作目录。Termux 的 home 有七十多万个文件，扫描要两分钟以上；
+# 固定到一个只有一个说明文件的目录，启动即可快十几倍。
+if [ "${DEVECO_HERE:-0}" = "1" ]; then
+  WORKDIR="${DEVECO_WORKDIR:-$PWD}"
+else
+  WORKDIR="${DEVECO_WORKDIR:-/root/deveco-work}"
+fi
+
 # --shared-tmp 让容器与 Termux 共用 /tmp（deveco 的临时文件与登录回调会用到）。
 # 内层用登录 shell，保证 /root/.bashrc 里的 PATH 等环境生效；
-# 再尝试切到 Termux 的当前目录，失败则留在容器默认目录，不影响启动。
+# 再切到上面选定的工作目录，目录不存在就建一个，失败也不影响启动。
 exec proot-distro login "$DISTRO" --shared-tmp -- /bin/bash -lc '
-  cd "$1" 2>/dev/null || true
+  workdir="$1"
   shift
+  mkdir -p "$workdir" 2>/dev/null || true
+  cd "$workdir" 2>/dev/null || true
   if [ ! -x /root/.local/bin/deveco ]; then
     echo "错误：容器内未安装 DevEco Code（缺少 /root/.local/bin/deveco）" >&2
     echo "安装说明：https://github.com/kingopenr010077/deveco-linux-arm64" >&2
     exit 127
   fi
   exec /root/.local/bin/deveco "$@"
-' bash "$PWD" "$@"
+' bash "$WORKDIR" "$@"
 WRAPPER
 
 chmod 755 "$TARGET"
