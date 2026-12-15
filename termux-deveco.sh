@@ -64,6 +64,8 @@ exec proot-distro login "$DISTRO" --shared-tmp -- /bin/bash -lc '
   shift
   mkdir -p "$workdir" 2>/dev/null || true
   cd "$workdir" 2>/dev/null || true
+  # 上次被强杀留下的 .running-<pid> 标记会让启动弹出 Collect Logs 页面
+  rm -f "$HOME/.local/share/deveco/log/.running-"* 2>/dev/null || true
   if [ ! -x /root/.local/bin/deveco ]; then
     echo "错误：容器内未安装 DevEco Code（缺少 /root/.local/bin/deveco）" >&2
     echo "安装说明：https://github.com/kingopenr010077/deveco-linux-arm64" >&2
