@@ -141,6 +141,7 @@ cat ~/.local/share/deveco/login-url.txt
 | `Configure DevEco Studio Path` | `hasConfiguredDevEcoHome()` 为假（`DEVECO_HOME` 为空且没有已保存路径） | 设 `DEVECO_HOME` 为任意存在的目录 |
 | 产品协议页 | `productAgreementDetails().accepted` 为假 | 接受一次即写入 `~/.local/state/deveco/product-agreement.json`，之后永久生效 |
 | `review_required` 协议页 | 服务端要求新版本协议 | 只能重新接受，属正常合规提示 |
+| `Collect Logs` 日志上传页 | 上次进程被强杀，`~/.local/share/deveco/log/.running-<pid>` 残留，且 `kv.json` 的 `crash_upload_enabled` 为 `true` | 置 `crash_upload_enabled: false` |
 | 启动递归遍历目录 | `FileWatcher` 用 inotify 递归订阅工作目录 | `DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true` |
 | `project copy refresh` 整目录复制 | 选中项目时复制快照 | `DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1` |
 | 在超大目录里启动 | deveco 启动时扫描工作目录，文件越多越慢 | 换到一个只有少量文件的目录启动（见下节） |
@@ -171,6 +172,36 @@ console.log("accepted:", p.accepted, "upload:", p.upload.state)
 ```
 
 副作用：关闭 file watcher 后编辑文件不会实时触发刷新（LSP 诊断、依赖变更提示不自动更新）；关闭 copy-on-select 后不再生成项目工作副本。proot 下 `fs.inotify.max_user_watches` 只有 4096，监听本来就不完整，因此这份取舍通常划算。
+
+### 关掉「Collect Logs」日志上传页
+
+现象：启动时先出现一页 `Collect Logs`，列出 `deveco.log` / MCP 日志，要求选文件后 `Upload` 或 `Skip`，按 Esc 或 `Skip` 才能继续。
+
+原因在 `packages/opencode/src/cli/crash-detect.ts`：
+
+1. 每次启动往 `~/.local/share/deveco/log/` 写 `.running-<pid>` 标记
+2. 正常退出会删掉自己的标记；被 `kill -9`、崩溃或被终端带走则留下
+3. 下次启动扫描到死 PID 的标记 → 判定「上次崩溃」→ 弹 `Collect Logs`
+
+所以频繁强杀进程（改配置、调试时很常见）就会反复看到这一页。
+
+彻底关掉：
+
+```bash
+python3 - <<'PY'
+import json, pathlib
+
+file = pathlib.Path.home() / ".local/state/deveco/kv.json"
+file.parent.mkdir(parents=True, exist_ok=True)
+kv = json.loads(file.read_text()) if file.exists() and file.stat().st_size else {}
+kv["crash_upload_enabled"] = False
+file.write_text(json.dumps(kv, indent=2, ensure_ascii=False))
+PY
+rm -f ~/.local/share/deveco/log/.running-*
+```
+
+`crash_upload_enabled: false` 后 `checkOnStartup()` 直接返回，既不写标记也不再弹页；残留标记顺手删掉即可。`install-linux.sh` 已包含这一步。需要恢复时在 TUI 隐私设置里重新打开。
+
 
 ### 不要拿 home 目录当启动目录
 

@@ -134,6 +134,30 @@ ASOUND
   info "未检测到声卡，已写入 /etc/asound.conf 将 ALSA 静音（消除 TUI 提示音报错刷屏）"
 fi
 
+# ── 关闭崩溃日志上传提示 ──────────────────────────────────
+# 进程被强杀（kill -9、终端崩溃）后，下次启动会写入 .running-<pid> 残留标记，
+# 于是弹出「Collect Logs」页要求上传日志。上传与否存在 kv.json 的
+# crash_upload_enabled 里，默认 true。安装时置为 false：
+# 启动不再写标记、不再弹页；需要时可在 TUI 的隐私设置里重新打开。
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/deveco"
+LOG_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/deveco/log"
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$STATE_DIR/kv.json" <<'PYKV'
+import json, pathlib, sys
+
+file = pathlib.Path(sys.argv[1])
+file.parent.mkdir(parents=True, exist_ok=True)
+try:
+    kv = json.loads(file.read_text()) if file.exists() and file.stat().st_size else {}
+except Exception:
+    kv = {}
+kv["crash_upload_enabled"] = False
+file.write_text(json.dumps(kv, indent=2, ensure_ascii=False))
+PYKV
+  rm -f "$LOG_DIR"/.running-* 2>/dev/null || true
+  info "已关闭崩溃日志上传提示（可在 TUI 隐私设置里重新打开）"
+fi
+
 # ── PATH 提示 ───────────────────────────────────────────────
 case ":$PATH:" in
   *":$BIN_DIR:"*) ok "deveco 已可用：$($BIN_LINK --version 2>/dev/null || echo '?')" ;;
