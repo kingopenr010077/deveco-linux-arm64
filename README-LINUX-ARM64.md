@@ -132,6 +132,59 @@ cat ~/.local/share/deveco/login-url.txt
 - 仅支持中国区华为账号，非中国区会返回 451 / 「仅支持中国区账号」
 - 内置模型请求会先做实名/协议校验，未实名时 TUI 会引导
 
+## 用 OpenRouter 免费模型（不需要华为实名）
+
+内置 `deveco/*` 模型要求华为账号完成实名认证（`realName: false` 时 CLI 会在发起请求前拦截）。如果不想实名，可以改用 OpenRouter 的 `:free` 模型，完全免费且不需要实名。
+
+### 接入
+
+```bash
+deveco auth login openrouter     # 交互粘贴 sk-or-v1-... 开头的 key
+```
+
+key 也可由 `OPENROUTER_API_KEY` 环境变量提供。凭据存入 `~/.local/share/deveco/auth.json`（`LocalCrypto` 加密，`type: api`）。
+
+验证：
+
+```bash
+deveco models | grep ':free'
+```
+
+### 设为默认模型
+
+`~/.config/deveco/deveco.jsonc`：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+}
+```
+
+### 实测可用的免费模型（2026-12）
+
+| 模型 | 上下文 | 工具调用 | 备注 |
+|---|---|---|---|
+| `nvidia/nemotron-3-ultra-550b-a55b:free` | 1,000,000 | ✅ | 550B，综合最强，推荐做默认 |
+| `nvidia/nemotron-3.5-lightning:free` | 1,000,000 | ✅ | 快，适合小任务 |
+| `nvidia/nemotron-3.5-super-vl:free` | 1,000,000 | ✅ | 多模态 |
+| `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | 256,000 | ✅ | 轻量 |
+| `recursive/flint-v1.1:free` | 262,144 | ✅ | |
+| `liquid/lfm-3-1.7b:free` | 262,144 | ✅ | 太小，不建议 |
+| `openrouter/free` | 200,000 | ✅ | 自动路由到可用免费模型 |
+
+以下免费模型当前**不稳定**，别设为默认：`google/gemma-4-31b-it:free`、`google/gemma-4-26b-a4b-it:free`、`z-ai/glm-5.3:free`（上游 429 过载）、`meta/muse-ember-1.1:free`（`403 not available in your region`）、`scaledown/toolcall:free`（要求非空 `tools` 数组，普通对话 400）。
+
+### 额度与限流
+
+免费模型池是全站共享的，未充值账号约 **50 请求/天**，账户累计充值 $10 后升到 **1000 请求/天**。遇到 `429 Provider returned error ... temporarily rate-limited upstream` 不是配置问题，换一个免费模型即可：
+
+```bash
+deveco run --model "openrouter/nvidia/nemotron-3.5-lightning:free" "..."
+```
+
+TUI 内用 `/models` 切换。
+
 ## 已知限制
 
 - **权限沙箱在 Linux 上不可用**：`@bitfun-ai/sandbox` 只提供 darwin / win32 原生包。上游代码对非 macOS 是 fail-closed（懒加载时抛 `UnsupportedPlatform`），因此 Linux 上以完全访问模式运行，不影响主流程。
