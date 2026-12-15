@@ -132,6 +132,33 @@ cat ~/.local/share/deveco/login-url.txt
 - 仅支持中国区华为账号，非中国区会返回 451 / 「仅支持中国区账号」
 - 内置模型请求会先做实名/协议校验，未实名时 TUI 会引导
 
+## 在 Termux 里一条命令启动（推荐）
+
+不想每次敲 `proot-distro login ubuntu` 再进容器，就在 **Termux 原生环境**装一个透传命令：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kingopenr010077/deveco-linux-arm64/main/termux-deveco.sh | bash
+```
+
+之后在 Termux 任意目录：
+
+```bash
+deveco                 # 直接进 TUI
+deveco run "问题"       # 单次问答
+deveco upgrade         # 升级
+```
+
+包装脚本做的事：
+
+- `proot-distro login ubuntu --shared-tmp -- /bin/bash -lc ...`
+- 把当前 Termux 目录带进容器（`cd` 失败也只是退回容器默认目录，不阻断启动）
+- 参数原样透传给容器内的 `/root/.local/bin/deveco`
+- 容器内没装 deveco 时给出安装提示并非零退出
+
+换发行版：`DEVECO_DISTRO=debian deveco`。卸载：`rm "${PREFIX}/bin/deveco"`。
+
+注意必须在 Termux 原生环境执行安装脚本；在容器里执行会因 `proot-distro` 拒绝嵌套而报错。
+
 ## 用 OpenRouter 免费模型（不需要华为实名）
 
 内置 `deveco/*` 模型要求华为账号完成实名认证（`realName: false` 时 CLI 会在发起请求前拦截）。如果不想实名，可以改用 OpenRouter 的 `:free` 模型，完全免费且不需要实名。
