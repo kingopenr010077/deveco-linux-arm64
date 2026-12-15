@@ -142,6 +142,7 @@ cat ~/.local/share/deveco/login-url.txt
 | 产品协议页 | `productAgreementDetails().accepted` 为假 | 接受一次即写入 `~/.local/state/deveco/product-agreement.json`，之后永久生效 |
 | `review_required` 协议页 | 服务端要求新版本协议 | 只能重新接受，属正常合规提示 |
 | `Collect Logs` 日志上传页 | 上次进程被强杀，`~/.local/share/deveco/log/.running-<pid>` 残留，且 `kv.json` 的 `crash_upload_enabled` 为 `true` | 置 `crash_upload_enabled: false` |
+| `Safety Check: Is this a project you trust?` | 未信任的目录；home 目录永远弹窗且不落盘 | `DEVECO_TRUST=1` |
 | 启动递归遍历目录 | `FileWatcher` 用 inotify 递归订阅工作目录 | `DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true` |
 | `project copy refresh` 整目录复制 | 选中项目时复制快照 | `DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1` |
 | 在超大目录里启动 | deveco 启动时扫描工作目录，文件越多越慢 | 换到一个只有少量文件的目录启动（见下节） |
@@ -150,6 +151,7 @@ cat ~/.local/share/deveco/login-url.txt
 
 ```bash
 export DEVECO_HOME=/opt/devecostudio
+export DEVECO_TRUST=1
 export DEVECO_EXPERIMENTAL_DISABLE_FILEWATCHER=true
 export DEVECO_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1
 ```
