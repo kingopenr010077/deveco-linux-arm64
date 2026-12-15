@@ -184,8 +184,27 @@ deveco models | grep ':free'
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+  "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+  "small_model": "openrouter/nvidia/nemotron-3.5-lightning:free"
 }
+```
+
+`small_model` 用于生成会话标题、压缩上下文等辅助调用。**不设置时它会落到 `anthropic/claude-haiku-4.5`，在中国大陆会返回 `403 This model is not available in your region.`**，标题生成失败并刷错误日志。用免费模型覆盖掉即可。
+
+### 模型 ID 的写法陷阱
+
+`openrouter/free` 这个自动路由模型，provider 是 `openrouter`，模型 ID 本身也叫 `openrouter/free`，因此完整标识要写两次：
+
+```bash
+deveco run --model "openrouter/openrouter/free" "..."   # ✅ 可用
+deveco run --model "openrouter/free" "..."              # ❌ Model not found，请求不会发出
+```
+
+同理，TUI 的 `/models` 里如果看到 `openrouter/free` 并被选中，会静默失败——界面没有回复也没有报错，因为模型解析阶段就退出了。日志里表现为只有 `small=true` 的标题请求，没有主模型的 `small=false` 请求：
+
+```
+message=stream providerID=openrouter modelID=... small=true agent=title   ← 有
+（缺失 small=false agent=build）                                          ← 主请求没发出去
 ```
 
 ### 实测可用的免费模型（2026-12）
